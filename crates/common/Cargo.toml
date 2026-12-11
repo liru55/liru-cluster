@@ -1,0 +1,18 @@
+# 共通ライブラリのクレート定義。
+[package]
+name = "liru-cluster-common"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Liru Cluster のコントローラ／エージェント共通部品（型・設定・通信）"
+
+[dependencies]
+tokio.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+time.workspace = true
+anyhow.workspace = true

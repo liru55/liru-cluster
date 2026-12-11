@@ -1,0 +1,9 @@
+# コントローラ設定の例。実値は各環境に合わせて /etc/liru-cluster/controller.toml へ置く。
+# このファイルの IP は例示であり、実環境の値ではない。
+
+# 台帳 DB・CA・サーバ証明書を置く状態ディレクトリ
+state_dir = "/var/lib/liru-cluster-controller"
+# 待ち受ける IP（Tailscale インターフェースの IP を指定する。0.0.0.0 では開けない）
+bind_ip = "100.64.0.10"
+# 待ち受けポート
+port = 47620

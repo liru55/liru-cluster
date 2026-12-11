@@ -1,0 +1,22 @@
+# Liru Cluster コントローラの systemd ユニット。
+# 配置先: /etc/systemd/system/liru-cluster-controller.service
+# 設定は /etc/liru-cluster/controller.toml、状態は /var/lib/liru-cluster-controller。
+[Unit]
+Description=Liru Cluster Controller
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/liru-cluster-controller serve --config /etc/liru-cluster/controller.toml
+Restart=on-failure
+RestartSec=5
+# 台帳と CA を守るための最小限のハードニング。
+# 状態ディレクトリだけを書き込み可能にする。
+ProtectSystem=strict
+ReadWritePaths=/var/lib/liru-cluster-controller
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

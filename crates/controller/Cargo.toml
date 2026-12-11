@@ -1,0 +1,20 @@
+# コントローラのクレート定義。
+[package]
+name = "liru-cluster-controller"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Liru Cluster コントローラ（台帳 SQLite・CA・ノード一覧 API）"
+
+[dependencies]
+liru-cluster-common = { path = "../common" }
+tokio.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+# CSR の解析（from_pem）に x509-parser 機能が要る。
+rcgen = { workspace = true, features = ["x509-parser"] }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+time.workspace = true
+rusqlite = { version = "0.31", features = ["bundled"] }

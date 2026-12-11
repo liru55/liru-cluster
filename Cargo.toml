@@ -1,0 +1,28 @@
+#! Liru Cluster ワークスペースのルート定義。
+#!
+#! クレート構成:
+#! - `liru-cluster-common`     : コントローラ／エージェント共通の型・設定・通信部品
+#! - `liru-cluster-controller` : 台帳と CA を持つコントローラ
+#! - `liru-cluster-agent`      : 各ノードで動くエージェント
+
+[workspace]
+resolver = "2"
+members = ["crates/common", "crates/controller", "crates/agent"]
+
+[workspace.package]
+edition = "2021"
+license = "AGPL-3.0-only"
+
+# ワークスペース共通の依存指定。各クレートはここを参照して版を揃える。
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = "0.26"
+rustls-pki-types = "1"
+rcgen = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+anyhow = "1"
+libc = "0.2"

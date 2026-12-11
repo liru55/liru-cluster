@@ -1,0 +1,24 @@
+# Liru Cluster ノードエージェントの systemd ユニット。
+# 配置先: /etc/systemd/system/liru-cluster-agent.service
+# 設定は /etc/liru-cluster/agent.toml、状態は /var/lib/liru-cluster-agent。
+#
+# root で動かす理由: Docker ソケットの操作に実質 root 権限が要るため
+# （PHASE1.md「エージェントの実行ユーザー」参照）。
+# Docker ソケットへ届く必要があるので、ファイルシステムの強い分離は掛けず、
+# 待ち受けを Tailscale 面＋mTLS に限定することで守る。
+[Unit]
+Description=Liru Cluster Node Agent
+After=network-online.target tailscaled.service docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/liru-cluster-agent run --config /etc/liru-cluster/agent.toml
+Restart=on-failure
+RestartSec=5
+PrivateTmp=true
+ProtectHome=true
+ReadWritePaths=/var/lib/liru-cluster-agent
+
+[Install]
+WantedBy=multi-user.target

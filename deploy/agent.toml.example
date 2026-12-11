@@ -1,0 +1,16 @@
+# エージェント設定の例。実値は各ノードに合わせて /etc/liru-cluster/agent.toml へ置く。
+# このファイルの名前・IP は例示であり、実環境の値ではない。
+
+# クラスタ内でのノード名
+name = "node-example"
+# 鍵・CSR・証明書を置く状態ディレクトリ
+state_dir = "/var/lib/liru-cluster-agent"
+# 待ち受ける IP（このノードの Tailscale IP を指定する）
+bind_ip = "100.64.0.11"
+# 待ち受けポート
+port = 47610
+# コントローラの IP とポート
+controller_ip = "100.64.0.10"
+controller_port = 47620
+# 定期報告の間隔（秒）
+report_interval_secs = 60
