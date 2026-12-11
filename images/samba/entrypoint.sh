@@ -23,7 +23,7 @@ else
     echo "smb: password file not found ($PASS_FILE); user is not provisioned" >&2
 fi
 
-mkdir -p /export/share /export/archive /export/volumes
+mkdir -p /export/share /export/archive /export/volumes /export/docker/volumes
 # smbd を PID 1 で直接 exec すると setsid に失敗して起動できない
 # （"Failed to create session"）。シェルを PID 1 に残し、smbd は子として
 # フォアグラウンド相当（-F）で起動して wait する。終了シグナルは転送する。
