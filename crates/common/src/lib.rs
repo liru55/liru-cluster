@@ -8,5 +8,6 @@
 
 pub mod config;
 pub mod http;
+pub mod identity;
 pub mod timeutil;
 pub mod types;

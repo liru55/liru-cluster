@@ -125,6 +125,48 @@ pub fn ensure_server_cert(config: &ControllerConfig) -> Result<()> {
     Ok(())
 }
 
+/// コントローラがエージェントへ接続するときに使うクライアント証明書が無ければ発行する。
+///
+/// CN と SAN はサーバ証明書と同じ `liru-controller` とし、
+/// 用途（EKU）はクライアント認証のみに絞る。
+/// エージェントはこの CN を見て「コントローラからの操作か」を判定する。
+pub fn ensure_client_cert(config: &ControllerConfig) -> Result<()> {
+    if config.client_cert_path().exists() && config.client_key_path().exists() {
+        return Ok(());
+    }
+    let (ca_cert_pem, ca_key_pem) = ensure_ca(config)?;
+    let issuer = load_issuer(&ca_cert_pem, &ca_key_pem)?;
+
+    let key = KeyPair::generate().context("クライアント鍵の生成に失敗しました")?;
+    let mut params = CertificateParams::new(Vec::<String>::new())
+        .context("クライアント証明書パラメータの構築に失敗しました")?;
+    params.distinguished_name.push(
+        DnType::CommonName,
+        liru_cluster_common::identity::CONTROLLER_NAME,
+    );
+    let mut sans: Vec<SanType> = vec![SanType::DnsName(
+        liru_cluster_common::identity::CONTROLLER_NAME
+            .try_into()
+            .context("SAN の構築に失敗しました")?,
+    )];
+    if let Ok(ip) = config.bind_ip.parse::<IpAddr>() {
+        sans.push(SanType::IpAddress(ip));
+    }
+    params.subject_alt_names = sans;
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    params.serial_number = Some(SerialNumber::from(random_u64()?));
+    let now = OffsetDateTime::now_utc();
+    params.not_before = now - Duration::days(1);
+    params.not_after = now + Duration::days(365);
+
+    let cert = params
+        .signed_by(&key, &issuer)
+        .context("クライアント証明書の発行に失敗しました")?;
+    write_public(&config.client_cert_path(), &cert.pem())?;
+    write_secret(&config.client_key_path(), &key.serialize_pem())?;
+    Ok(())
+}
+
 /// CSR に署名してノード証明書を発行し、（証明書 PEM, シリアル文字列）を返す。
 ///
 /// 証明書の CN と SAN は、発行側でノード名と IP に固定する

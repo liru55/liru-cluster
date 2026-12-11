@@ -1,11 +1,20 @@
 //! Liru Cluster コントローラのエントリポイント。
 //!
 //! サブコマンド:
-//! - `serve`  : 台帳と CA を用意し、ノード報告を受ける API を待ち受ける。
-//! - `issue`  : エージェントから受け取った CSR に署名し、ノード証明書を発行する（TOFU 登録）。
-//! - `nodes`  : 台帳のノード一覧を表示する。
+//! - `serve`      : 台帳と CA を用意し、ノード報告と配置操作を受ける API を待ち受ける。
+//! - `issue`      : エージェントから受け取った CSR に署名し、ノード証明書を発行する（TOFU 登録）。
+//! - `nodes`      : 台帳のノード一覧を表示する。
+//! - `deploy`     : 配置定義を台帳へ登録し、対象ノードへ作成・起動を指示する。
+//! - `placements` : 台帳の配置一覧を表示する。
+//! - `start` / `stop` / `remove` : 配置済みコンテナの起動・停止・削除を指示する。
+//! - `logs`       : 配置済みコンテナのログを表示する。
 //!
-//! 使い方: `liru-cluster-controller <serve|issue|nodes> --config <path> [追加引数]`
+//! 使い方: `liru-cluster-controller <コマンド> --config <path> [追加引数]`
+//!
+//! 認証の要点（フェーズ2）:
+//! - ノード報告は、接続元証明書の CN と報告されたノード名の一致を確認してから受け付ける。
+//! - 配置まわりの API は、コントローラ自身のクライアント証明書（CN = `liru-controller`）
+//!   を持つ接続からだけ受け付ける。CLI はこの証明書で稼働中コントローラへ接続する。
 
 mod ca;
 mod ledger;
@@ -13,7 +22,11 @@ mod ledger;
 use anyhow::{Context, Result};
 use liru_cluster_common::config::ControllerConfig;
 use liru_cluster_common::http::{self, Request, Response};
-use liru_cluster_common::types::NodeReport;
+use liru_cluster_common::identity::{identity_matches, CONTROLLER_NAME};
+use liru_cluster_common::types::{
+    valid_container_name, CreatePlacementRequest, NodeRecord, NodeReport, PlacementRecord,
+};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
@@ -51,11 +64,23 @@ async fn main() -> Result<()> {
         "serve" => serve(&args[1..]).await,
         "issue" => issue(&args[1..]),
         "nodes" => nodes(&args[1..]),
+        "deploy" => deploy(&args[1..]).await,
+        "placements" => placements(&args[1..]).await,
+        "start" | "stop" | "remove" => placement_action(command, &args[1..]).await,
+        "logs" => logs(&args[1..]).await,
         _ => {
-            eprintln!("使い方: liru-cluster-controller <serve|issue|nodes> --config <path> [引数]");
+            eprintln!("使い方: liru-cluster-controller <serve|issue|nodes|deploy|placements|start|stop|remove|logs> --config <path> [引数]");
             std::process::exit(2);
         }
     }
+}
+
+/// コントローラの稼働状態（serve のハンドラが共有するもの）。
+struct ControllerState {
+    /// 台帳。SQLite は同期 API のため Mutex 越しに触る。
+    ledger: Arc<Mutex<Ledger>>,
+    /// エージェントへ接続するときのクライアント TLS 設定。
+    client_tls: Arc<rustls::ClientConfig>,
 }
 
 /// `serve`: CA と台帳を用意し、mTLS の API サーバを起動する。
@@ -64,8 +89,16 @@ async fn serve(args: &[String]) -> Result<()> {
     std::fs::create_dir_all(&config.state_dir).context("状態ディレクトリを作れません")?;
     ca::ensure_ca(&config)?;
     ca::ensure_server_cert(&config)?;
+    ca::ensure_client_cert(&config)?;
 
-    let ledger = Arc::new(Mutex::new(Ledger::open(&config.ledger_path())?));
+    let state = Arc::new(ControllerState {
+        ledger: Arc::new(Mutex::new(Ledger::open(&config.ledger_path())?)),
+        client_tls: http::client_config(
+            &config.ca_cert_path(),
+            &config.client_cert_path(),
+            &config.client_key_path(),
+        )?,
+    });
     let tls = http::server_config(
         &config.ca_cert_path(),
         &config.server_cert_path(),
@@ -80,39 +113,318 @@ async fn serve(args: &[String]) -> Result<()> {
     );
 
     http::serve(listener, tls, move |request: Request| {
-        let ledger = ledger.clone();
-        async move { handle_request(&ledger, request) }
+        let state = state.clone();
+        async move { handle_request(&state, request).await }
     })
     .await
 }
 
-/// API のルーティング。台帳は Mutex 越しに同期的に触る（SQLite は同期 API のため）。
-fn handle_request(ledger: &Arc<Mutex<Ledger>>, request: Request) -> Response {
+/// JSON のエラーレスポンスを作る。
+fn error_response(status: u16, message: &str) -> Response {
+    Response::json(status, &serde_json::json!({"error": message}))
+}
+
+/// API のルーティング。
+async fn handle_request(state: &ControllerState, request: Request) -> Response {
     match (request.method.as_str(), request.path.as_str()) {
-        ("POST", "/api/nodes/report") => {
-            let report: NodeReport = match serde_json::from_slice(&request.body) {
-                Ok(report) => report,
-                Err(err) => {
-                    return Response::json(400, &serde_json::json!({"error": err.to_string()}));
-                }
-            };
-            let mut ledger = ledger.lock().expect("台帳ロックが壊れています");
-            match ledger.upsert_node_report(&report) {
-                Ok(()) => Response::json(200, &serde_json::json!({"ok": true})),
-                Err(err) => Response::json(500, &serde_json::json!({"error": err.to_string()})),
-            }
-        }
+        ("POST", "/api/nodes/report") => handle_node_report(state, &request),
         ("GET", "/api/nodes") => {
-            let ledger = ledger.lock().expect("台帳ロックが壊れています");
+            let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
             match ledger.list_nodes() {
                 Ok(nodes) => Response::json(200, &nodes),
-                Err(err) => {
-                    Response::json(500, &serde_json::json!({"error": err.to_string()}))
-                }
+                Err(err) => error_response(500, &err.to_string()),
             }
         }
         ("GET", "/healthz") => Response::json(200, &serde_json::json!({"status": "ok"})),
-        _ => Response::json(404, &serde_json::json!({"error": "not found"})),
+        _ if request.path.starts_with("/api/placements") => {
+            handle_placements(state, request).await
+        }
+        _ => error_response(404, "not found"),
+    }
+}
+
+/// ノード報告の受け付け。
+///
+/// 接続元証明書の CN と、報告されたノード名が一致する場合だけ台帳へ反映する。
+/// 一致しない報告は、他ノードの証明書で成り済ました報告として拒否する。
+fn handle_node_report(state: &ControllerState, request: &Request) -> Response {
+    let report: NodeReport = match serde_json::from_slice(&request.body) {
+        Ok(report) => report,
+        Err(err) => return error_response(400, &err.to_string()),
+    };
+    if !identity_matches(request.peer_name.as_deref(), &report.name) {
+        return error_response(
+            403,
+            "証明書の名前と報告されたノード名が一致しません",
+        );
+    }
+    let mut ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+    match ledger.upsert_node_report(&report) {
+        Ok(()) => Response::json(200, &serde_json::json!({"ok": true})),
+        Err(err) => error_response(500, &err.to_string()),
+    }
+}
+
+/// 配置まわりの API。コントローラ自身の証明書を持つ接続だけを受け付ける。
+async fn handle_placements(state: &ControllerState, request: Request) -> Response {
+    if !identity_matches(request.peer_name.as_deref(), CONTROLLER_NAME) {
+        return error_response(403, "配置操作はコントローラからだけ受け付けます");
+    }
+    let path = request.path.clone();
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    match (request.method.as_str(), segments.as_slice()) {
+        ("GET", ["api", "placements"]) => {
+            let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+            match ledger.list_placements() {
+                Ok(placements) => Response::json(200, &placements),
+                Err(err) => error_response(500, &err.to_string()),
+            }
+        }
+        ("POST", ["api", "placements"]) => deploy_placement(state, &request).await,
+        ("POST", ["api", "placements", id, action]) => {
+            let Ok(id) = id.parse::<i64>() else {
+                return error_response(400, "配置 ID の形式が不正です");
+            };
+            placement_op(state, id, action).await
+        }
+        ("GET", ["api", "placements", id, "logs"]) => {
+            let Ok(id) = id.parse::<i64>() else {
+                return error_response(400, "配置 ID の形式が不正です");
+            };
+            let tail = query_value(&request.query, "tail")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(100);
+            placement_logs(state, id, tail).await
+        }
+        _ => error_response(404, "not found"),
+    }
+}
+
+/// クエリ文字列（`a=1&b=2` 形式）から 1 項目を取り出す。
+fn query_value(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == key {
+            Some(v.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// 配置先ノードを台帳から引き、エージェントへの接続情報を返す。
+fn resolve_node(state: &ControllerState, node_name: &str) -> Result<NodeRecord, Response> {
+    let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+    match ledger.get_node(node_name) {
+        Ok(Some(node)) => Ok(node),
+        Ok(None) => Err(error_response(404, "ノードが台帳にありません")),
+        Err(err) => Err(error_response(500, &err.to_string())),
+    }
+}
+
+/// 配置 ID から配置とノードを引く。
+fn resolve_placement(
+    state: &ControllerState,
+    id: i64,
+) -> Result<(PlacementRecord, NodeRecord), Response> {
+    let placement = {
+        let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+        match ledger.get_placement(id) {
+            Ok(Some(placement)) => placement,
+            Ok(None) => return Err(error_response(404, "配置が台帳にありません")),
+            Err(err) => return Err(error_response(500, &err.to_string())),
+        }
+    };
+    let node = resolve_node(state, &placement.node_name)?;
+    Ok((placement, node))
+}
+
+/// エージェントへ POST し、応答をそのまま（ステータスとボディで）返す。
+async fn agent_post<T: serde::Serialize>(
+    state: &ControllerState,
+    node: &NodeRecord,
+    path: &str,
+    body: &T,
+) -> Result<(u16, Vec<u8>), Response> {
+    let ip: IpAddr = node
+        .tailscale_ip
+        .parse()
+        .map_err(|_| error_response(500, "ノードの IP が不正です"))?;
+    http::post_json(
+        state.client_tls.clone(),
+        ip,
+        node.agent_port,
+        &node.name,
+        path,
+        body,
+    )
+    .await
+    .map_err(|err| error_response(502, &format!("エージェントへ届きません: {:#}", err)))
+}
+
+/// エージェントへ GET する。
+async fn agent_get(
+    state: &ControllerState,
+    node: &NodeRecord,
+    path: &str,
+) -> Result<(u16, Vec<u8>), Response> {
+    let ip: IpAddr = node
+        .tailscale_ip
+        .parse()
+        .map_err(|_| error_response(500, "ノードの IP が不正です"))?;
+    http::get(state.client_tls.clone(), ip, node.agent_port, &node.name, path)
+        .await
+        .map_err(|err| error_response(502, &format!("エージェントへ届きません: {:#}", err)))
+}
+
+/// エージェント応答を検証し、成功ならボディを JSON として読む。
+///
+/// エージェント側のエラー（500 + `{"error": ...}`）は 502 に包んで返す。
+fn agent_json(status: u16, body: &[u8]) -> Result<serde_json::Value, Response> {
+    if (200..300).contains(&status) {
+        serde_json::from_slice(body)
+            .map_err(|err| error_response(502, &format!("エージェント応答の解析に失敗しました: {}", err)))
+    } else {
+        let message = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned());
+        Err(error_response(502, &format!("エージェントがエラーを返しました: {}", message)))
+    }
+}
+
+/// 配置の作成（台帳登録→エージェントで作成→起動）。
+///
+/// エージェント側の実行に失敗した場合も、配置（＝意図）は台帳に残し、
+/// エラーとして呼び出し元へ返す。再実行は同じ配置の作り直しとして冪等に扱う。
+async fn deploy_placement(state: &ControllerState, request: &Request) -> Response {
+    let req: CreatePlacementRequest = match serde_json::from_slice(&request.body) {
+        Ok(req) => req,
+        Err(err) => return error_response(400, &err.to_string()),
+    };
+    if !valid_container_name(&req.spec.name) {
+        return error_response(400, "コンテナ名が規則に合いません");
+    }
+    let node = match resolve_node(state, &req.node) {
+        Ok(node) => node,
+        Err(response) => return response,
+    };
+    let placement = {
+        let mut ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+        match ledger.create_placement(&req.node, &req.spec) {
+            Ok(placement) => placement,
+            Err(err) => return error_response(500, &err.to_string()),
+        }
+    };
+
+    // 作成→起動の順で指示する。エージェント側の作成は冪等（同名は既存を返す）。
+    match agent_post(state, &node, "/containers/create", &req.spec).await {
+        Ok((status, body)) => {
+            if let Err(response) = agent_json(status, &body) {
+                return response;
+            }
+        }
+        Err(response) => return response,
+    }
+    let start_path = format!("/containers/{}/start", req.spec.name);
+    match agent_post(state, &node, &start_path, &serde_json::json!({})).await {
+        Ok((status, body)) => match agent_json(status, &body) {
+            Ok(started) => Response::json(
+                201,
+                &serde_json::json!({"placement": placement, "container": started}),
+            ),
+            Err(response) => response,
+        },
+        Err(response) => response,
+    }
+}
+
+/// 配置済みコンテナへの操作（start / stop / remove）。
+async fn placement_op(state: &ControllerState, id: i64, action: &str) -> Response {
+    let (placement, node) = match resolve_placement(state, id) {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+    let name = placement.spec.name.clone();
+    match action {
+        "start" | "stop" => {
+            let path = format!("/containers/{}/{}", name, action);
+            match agent_post(state, &node, &path, &serde_json::json!({})).await {
+                Ok((status, body)) => match agent_json(status, &body) {
+                    Ok(container) => {
+                        let desired = if action == "start" { "running" } else { "stopped" };
+                        let mut ledger =
+                            state.ledger.lock().expect("台帳ロックが壊れています");
+                        if let Err(err) = ledger.set_placement_desired_state(id, desired) {
+                            return error_response(500, &err.to_string());
+                        }
+                        Response::json(
+                            200,
+                            &serde_json::json!({"placement_id": id, "container": container}),
+                        )
+                    }
+                    Err(response) => response,
+                },
+                Err(response) => response,
+            }
+        }
+        "remove" => {
+            // 動いていても消せるよう、先に停止を試みてから削除する
+            // （停止の失敗＝既に止まっている等は、削除の結果で判断する）。
+            let stop_path = format!("/containers/{}/stop", name);
+            let _ = agent_post(state, &node, &stop_path, &serde_json::json!({})).await;
+            let remove_path = format!("/containers/{}/remove", name);
+            match agent_post(
+                state,
+                &node,
+                &remove_path,
+                &serde_json::json!({"force": false}),
+            )
+            .await
+            {
+                Ok((status, body)) => match agent_json(status, &body) {
+                    Ok(_) => {
+                        let mut ledger =
+                            state.ledger.lock().expect("台帳ロックが壊れています");
+                        match ledger.delete_placement(id) {
+                            Ok(()) => Response::json(
+                                200,
+                                &serde_json::json!({"ok": true, "removed": name}),
+                            ),
+                            Err(err) => error_response(500, &err.to_string()),
+                        }
+                    }
+                    Err(response) => response,
+                },
+                Err(response) => response,
+            }
+        }
+        _ => error_response(404, "not found"),
+    }
+}
+
+/// 配置済みコンテナのログ取得（エージェント経由）。
+async fn placement_logs(state: &ControllerState, id: i64, tail: u32) -> Response {
+    let (placement, node) = match resolve_placement(state, id) {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+    let path = format!("/containers/{}/logs?tail={}", placement.spec.name, tail);
+    match agent_get(state, &node, &path).await {
+        Ok((status, body)) => {
+            if (200..300).contains(&status) {
+                Response {
+                    status: 200,
+                    body,
+                }
+            } else {
+                match agent_json(status, &body) {
+                    Ok(_) => error_response(502, "エージェントがエラーを返しました"),
+                    Err(response) => response,
+                }
+            }
+        }
+        Err(response) => response,
     }
 }
 
@@ -169,5 +481,135 @@ fn nodes(args: &[String]) -> Result<()> {
             node.last_seen_at.as_deref().unwrap_or("-"),
         );
     }
+    Ok(())
+}
+
+/// CLI から稼働中コントローラへ接続するためのクライアントを用意する。
+///
+/// クライアント証明書が無ければ、CA からその場で発行する
+/// （`serve` の起動時発行と同じ経路。冪等）。
+/// 戻り値は（TLS 設定, 接続先 IP, ポート）。
+fn cli_client(config: &ControllerConfig) -> Result<(Arc<rustls::ClientConfig>, IpAddr, u16)> {
+    std::fs::create_dir_all(&config.state_dir).context("状態ディレクトリを作れません")?;
+    ca::ensure_ca(config)?;
+    ca::ensure_client_cert(config)?;
+    let tls = http::client_config(
+        &config.ca_cert_path(),
+        &config.client_cert_path(),
+        &config.client_key_path(),
+    )?;
+    let ip: IpAddr = config
+        .bind_ip
+        .parse()
+        .context("bind_ip の形式が不正です")?;
+    Ok((tls, ip, config.port))
+}
+
+/// CLI 用：コントローラ API へ POST し、JSON 応答を返す。
+async fn cli_post<T: serde::Serialize>(
+    config: &ControllerConfig,
+    path: &str,
+    body: &T,
+) -> Result<(u16, serde_json::Value)> {
+    let (tls, ip, port) = cli_client(config)?;
+    let (status, raw) = http::post_json(tls, ip, port, CONTROLLER_NAME, path, body).await?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&raw).context("コントローラ応答の解析に失敗しました")?;
+    Ok((status, value))
+}
+
+/// CLI 用：コントローラ API へ GET し、JSON 応答を返す。
+async fn cli_get(config: &ControllerConfig, path: &str) -> Result<(u16, serde_json::Value)> {
+    let (tls, ip, port) = cli_client(config)?;
+    let (status, raw) = http::get(tls, ip, port, CONTROLLER_NAME, path).await?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&raw).context("コントローラ応答の解析に失敗しました")?;
+    Ok((status, value))
+}
+
+/// API のエラー応答を CLI のエラーへ変換する。
+fn cli_check(status: u16, value: &serde_json::Value) -> Result<()> {
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        let message = value
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("不明なエラー");
+        Err(anyhow::anyhow!("コントローラがステータス {} を返しました: {}", status, message))
+    }
+}
+
+/// `deploy`: 配置定義ファイル（JSON）を読み、コントローラへ登録と実体化を依頼する。
+///
+/// 使い方: `deploy --config <path> --node <ノード名> --spec <定義ファイル.json>`
+async fn deploy(args: &[String]) -> Result<()> {
+    let config = ControllerConfig::load(&config_path(args)?)?;
+    let node = flag_value(args, "--node")?;
+    let spec_path = flag_value(args, "--spec")?;
+    let spec_text = std::fs::read_to_string(&spec_path)
+        .with_context(|| format!("配置定義を読めません: {}", spec_path))?;
+    let spec: liru_cluster_common::types::ContainerSpec =
+        serde_json::from_str(&spec_text).context("配置定義の形式が不正です")?;
+    let request = CreatePlacementRequest { node, spec };
+    let (status, value) = cli_post(&config, "/api/placements", &request).await?;
+    cli_check(status, &value)?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+/// `placements`: 台帳の配置一覧を表示する。
+async fn placements(args: &[String]) -> Result<()> {
+    let config = ControllerConfig::load(&config_path(args)?)?;
+    let (status, value) = cli_get(&config, "/api/placements").await?;
+    cli_check(status, &value)?;
+    let list: Vec<PlacementRecord> =
+        serde_json::from_value(value).context("配置一覧の形式が不正です")?;
+    if list.is_empty() {
+        println!("配置はありません");
+        return Ok(());
+    }
+    for placement in list {
+        println!(
+            "id={} node={} name={} image={} desired={}",
+            placement.id,
+            placement.node_name,
+            placement.spec.name,
+            placement.spec.image,
+            placement.desired_state
+        );
+    }
+    Ok(())
+}
+
+/// `start` / `stop` / `remove`: 配置済みコンテナへの操作をコントローラへ依頼する。
+///
+/// 使い方: `<start|stop|remove> --config <path> --id <配置ID>`
+async fn placement_action(command: &str, args: &[String]) -> Result<()> {
+    let config = ControllerConfig::load(&config_path(args)?)?;
+    let id = flag_value(args, "--id")?;
+    let path = format!("/api/placements/{}/{}", id, command);
+    let (status, value) = cli_post(&config, &path, &serde_json::json!({})).await?;
+    cli_check(status, &value)?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+/// `logs`: 配置済みコンテナのログを表示する。
+///
+/// 使い方: `logs --config <path> --id <配置ID> [--tail <行数>]`
+async fn logs(args: &[String]) -> Result<()> {
+    let config = ControllerConfig::load(&config_path(args)?)?;
+    let id = flag_value(args, "--id")?;
+    let tail = flag_value(args, "--tail").unwrap_or_else(|_| "100".to_string());
+    let (tls, ip, port) = cli_client(&config)?;
+    let path = format!("/api/placements/{}/logs?tail={}", id, tail);
+    let (status, raw) = http::get(tls, ip, port, CONTROLLER_NAME, &path).await?;
+    if !(200..300).contains(&status) {
+        let value: serde_json::Value =
+            serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null);
+        cli_check(status, &value)?;
+    }
+    print!("{}", String::from_utf8_lossy(&raw));
     Ok(())
 }

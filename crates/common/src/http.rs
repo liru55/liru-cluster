@@ -33,8 +33,15 @@ pub struct Request {
     pub method: String,
     /// パス（クエリ文字列を含まない）。
     pub path: String,
+    /// クエリ文字列（`?` より後ろ。無ければ空）。
+    pub query: String,
     /// ボディ全体。
     pub body: Vec<u8>,
+    /// 接続元クライアント証明書の CN（mTLS のピア識別名）。
+    ///
+    /// ハンドラはこれと「相手が名乗った名前」の一致を確認してから
+    /// 報告や操作を受け付ける（[`crate::identity`] 参照）。
+    pub peer_name: Option<String>,
 }
 
 /// HTTP レスポンス。
@@ -153,13 +160,24 @@ where
 }
 
 /// 1 接続分の読み取り→ハンドラ呼び出し→書き戻し。
-async fn handle_connection<S, F, Fut>(mut stream: S, handler: &F) -> Result<()>
+async fn handle_connection<F, Fut>(
+    mut stream: tokio_rustls::server::TlsStream<TcpStream>,
+    handler: &F,
+) -> Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     F: Fn(Request) -> Fut,
     Fut: std::future::Future<Output = Response>,
 {
-    let request = read_request(&mut stream).await?;
+    // ハンドシェイク済みの接続から、相手の証明書（リーフ）の CN を取り出す。
+    // 検証（CA 署名の確認）は rustls 側で済んでいる。ここでは識別名だけを見る。
+    let peer_name = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .and_then(|cert| crate::identity::peer_common_name(cert.as_ref()));
+    let mut request = read_request(&mut stream).await?;
+    request.peer_name = peer_name;
     let response = handler(request).await;
     write_response(&mut stream, &response).await?;
     stream.flush().await.ok();
@@ -197,7 +215,11 @@ where
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let raw_path = parts.next().unwrap_or("/").to_string();
-    let path = raw_path.split('?').next().unwrap_or("/").to_string();
+    // パスとクエリを分ける（クエリはログ取得の tail 指定などで使う）。
+    let (path, query) = match raw_path.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (raw_path, String::new()),
+    };
 
     let mut content_length: usize = 0;
     for line in lines {
@@ -222,7 +244,14 @@ where
     }
     body.truncate(content_length);
 
-    Ok(Request { method, path, body })
+    Ok(Request {
+        method,
+        path,
+        query,
+        body,
+        // ピア識別名は handle_connection がハンドシェイク結果から埋める。
+        peer_name: None,
+    })
 }
 
 /// レスポンスを書き出す。
@@ -234,8 +263,10 @@ where
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
         _ => "Status",
     };
     let head = format!(

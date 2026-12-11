@@ -16,8 +16,8 @@ const DOCKER_SOCKET: &str = "/var/run/docker.sock";
 
 /// このノードの報告を組み立てる。
 ///
-/// `name` と `tailscale_ip` は設定から受け取る（コードに固有情報を持たない）。
-pub async fn collect_report(name: &str, tailscale_ip: &str) -> Result<NodeReport> {
+/// `name` と `tailscale_ip`、`agent_port` は設定から受け取る（コードに固有情報を持たない）。
+pub async fn collect_report(name: &str, tailscale_ip: &str, agent_port: u16) -> Result<NodeReport> {
     let (docker_version, containers) = docker_info().await;
     Ok(NodeReport {
         name: name.to_string(),
@@ -28,6 +28,7 @@ pub async fn collect_report(name: &str, tailscale_ip: &str) -> Result<NodeReport
         disk_total_bytes: disk_stat().0,
         disk_free_bytes: disk_stat().1,
         containers,
+        agent_port,
     })
 }
 

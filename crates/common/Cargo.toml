@@ -16,3 +16,8 @@ serde_json.workspace = true
 toml.workspace = true
 time.workspace = true
 anyhow.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+# 証明書パースの単体テストで、テスト用証明書を生成するために使う。
+rcgen.workspace = true

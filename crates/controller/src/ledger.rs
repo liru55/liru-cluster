@@ -10,11 +10,11 @@
 
 use anyhow::{Context, Result};
 use liru_cluster_common::timeutil::now_rfc3339;
-use liru_cluster_common::types::{NodeRecord, NodeReport};
+use liru_cluster_common::types::{ContainerSpec, NodeRecord, NodeReport, PlacementRecord};
 use rusqlite::{params, Connection};
 
 /// 台帳スキーマの現行版数。
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// 台帳への接続を表す型。操作はすべてこの型のメソッド経由で行う。
 pub struct Ledger {
@@ -51,6 +51,15 @@ impl Ledger {
             self.conn
                 .execute_batch(SCHEMA_V1)
                 .context("スキーマ v1 の作成に失敗しました")?;
+            self.conn
+                .pragma_update(None, "user_version", 1)
+                .context("スキーマ版数の更新に失敗しました")?;
+        }
+        if version < 2 {
+            // v2: ノードへエージェントの待ち受けポートを持たせ、配置（placements）表を追加。
+            self.conn
+                .execute_batch(SCHEMA_V2)
+                .context("スキーマ v2 の適用に失敗しました")?;
             self.conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .context("スキーマ版数の更新に失敗しました")?;
@@ -89,8 +98,8 @@ impl Ledger {
             "INSERT INTO nodes
                (name, tailscale_ip, docker_version, cpu_cores, mem_bytes,
                 disk_total_bytes, disk_free_bytes, status, last_seen_at,
-                created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'online', ?8, ?8, ?8)
+                agent_port, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'online', ?8, ?9, ?8, ?8)
              ON CONFLICT(name) DO UPDATE SET
                tailscale_ip = excluded.tailscale_ip,
                docker_version = excluded.docker_version,
@@ -100,6 +109,7 @@ impl Ledger {
                disk_free_bytes = excluded.disk_free_bytes,
                status = 'online',
                last_seen_at = excluded.last_seen_at,
+               agent_port = excluded.agent_port,
                updated_at = excluded.updated_at",
             params![
                 report.name,
@@ -110,6 +120,7 @@ impl Ledger {
                 report.disk_total_bytes as i64,
                 report.disk_free_bytes as i64,
                 now,
+                report.agent_port as i64,
             ],
         )?;
 
@@ -150,30 +161,114 @@ impl Ledger {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, tailscale_ip, role, docker_version, cpu_cores,
                     mem_bytes, disk_total_bytes, disk_free_bytes, status,
-                    cert_serial, last_seen_at
+                    cert_serial, last_seen_at, agent_port
              FROM nodes ORDER BY name",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(NodeRecord {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                tailscale_ip: row.get(2)?,
-                role: row.get(3)?,
-                docker_version: row.get(4)?,
-                cpu_cores: row.get::<_, Option<i64>>(5)?.map(|v| v as u32),
-                mem_bytes: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-                disk_total_bytes: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
-                disk_free_bytes: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
-                status: row.get(9)?,
-                cert_serial: row.get(10)?,
-                last_seen_at: row.get(11)?,
-            })
-        })?;
+        let rows = stmt.query_map([], |row| node_record_from_row(row))?;
         let mut nodes = Vec::new();
         for row in rows {
             nodes.push(row?);
         }
         Ok(nodes)
+    }
+
+    /// 名前でノードを 1 件引く（操作の接続先解決用）。無ければ `None`。
+    pub fn get_node(&self, name: &str) -> Result<Option<NodeRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, tailscale_ip, role, docker_version, cpu_cores,
+                    mem_bytes, disk_total_bytes, disk_free_bytes, status,
+                    cert_serial, last_seen_at, agent_port
+             FROM nodes WHERE name = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![name], |row| node_record_from_row(row))?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 配置を作成する（同じノード・同じ名前があれば定義を差し替える）。
+    ///
+    /// 望ましい状態は `running` で作る。実体化は呼び出し側（コントローラの
+    /// 操作ハンドラ）がエージェントへ指示して行う。
+    pub fn create_placement(
+        &mut self,
+        node_name: &str,
+        spec: &ContainerSpec,
+    ) -> Result<PlacementRecord> {
+        let node_id: i64 = self
+            .conn
+            .query_row(
+                "SELECT id FROM nodes WHERE name = ?1",
+                params![node_name],
+                |row| row.get(0),
+            )
+            .with_context(|| format!("ノードが台帳にありません: {}", node_name))?;
+        let now = now_rfc3339();
+        let spec_json = serde_json::to_string(spec).context("配置定義の JSON 化に失敗しました")?;
+        self.conn.execute(
+            "INSERT INTO placements (node_id, name, spec_json, desired_state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'running', ?4, ?4)
+             ON CONFLICT(node_id, name) DO UPDATE SET
+               spec_json = excluded.spec_json,
+               desired_state = 'running',
+               updated_at = excluded.updated_at",
+            params![node_id, spec.name, spec_json, now],
+        )?;
+        let id: i64 = self.conn.query_row(
+            "SELECT id FROM placements WHERE node_id = ?1 AND name = ?2",
+            params![node_id, spec.name],
+            |row| row.get(0),
+        )?;
+        match self.get_placement(id)? {
+            Some(record) => Ok(record),
+            None => Err(anyhow::anyhow!("作成した配置が読み戻せません: id={}", id)),
+        }
+    }
+
+    /// 配置を 1 件引く。無ければ `None`。
+    pub fn get_placement(&self, id: i64) -> Result<Option<PlacementRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, n.name, p.spec_json, p.desired_state, p.created_at, p.updated_at
+             FROM placements p JOIN nodes n ON n.id = p.node_id
+             WHERE p.id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], |row| placement_from_row(row))?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 配置の一覧を返す。
+    pub fn list_placements(&self) -> Result<Vec<PlacementRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, n.name, p.spec_json, p.desired_state, p.created_at, p.updated_at
+             FROM placements p JOIN nodes n ON n.id = p.node_id
+             ORDER BY n.name, p.name",
+        )?;
+        let rows = stmt.query_map([], |row| placement_from_row(row))?;
+        let mut placements = Vec::new();
+        for row in rows {
+            placements.push(row?);
+        }
+        Ok(placements)
+    }
+
+    /// 配置の望ましい状態を更新する。
+    pub fn set_placement_desired_state(&mut self, id: i64, state: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE placements SET desired_state = ?1, updated_at = ?2 WHERE id = ?3",
+            params![state, now_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    /// 配置を削除する（コンテナ実体の削除が済んだあとに呼ぶ）。
+    pub fn delete_placement(&mut self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM placements WHERE id = ?1", params![id])?;
+        Ok(())
     }
 
     /// ボリュームを作成する（フェーズ 3 の受け皿。鍵は識別子のみを持つ）。
@@ -196,6 +291,44 @@ impl Ledger {
         )?;
         Ok(value)
     }
+}
+
+/// nodes 行（list_nodes / get_node の SELECT 順）を `NodeRecord` へ変換する。
+fn node_record_from_row(row: &rusqlite::Row) -> rusqlite::Result<NodeRecord> {
+    Ok(NodeRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        tailscale_ip: row.get(2)?,
+        role: row.get(3)?,
+        docker_version: row.get(4)?,
+        cpu_cores: row.get::<_, Option<i64>>(5)?.map(|v| v as u32),
+        mem_bytes: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+        disk_total_bytes: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+        disk_free_bytes: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+        status: row.get(9)?,
+        cert_serial: row.get(10)?,
+        last_seen_at: row.get(11)?,
+        agent_port: row.get::<_, i64>(12)? as u16,
+    })
+}
+
+/// placements 行（nodes と JOIN した SELECT 順）を `PlacementRecord` へ変換する。
+///
+/// spec_json の解析に失敗した場合は、変換エラーとして呼び出し側へ返す
+/// （台帳の破損を黙って通さないため）。
+fn placement_from_row(row: &rusqlite::Row) -> rusqlite::Result<PlacementRecord> {
+    let spec_json: String = row.get(2)?;
+    let spec: ContainerSpec = serde_json::from_str(&spec_json).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+    Ok(PlacementRecord {
+        id: row.get(0)?,
+        node_name: row.get(1)?,
+        spec,
+        desired_state: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
 }
 
 /// イメージ文字列（`name:tag`）を分解し、`images` 表へ登録して ID を返す。
@@ -279,6 +412,26 @@ CREATE TABLE volumes (
 );
 ";
 
+/// スキーマ v2 の差分（フェーズ2：操作系の前提）。
+///
+/// - nodes.agent_port：コントローラが操作でエージェントへ接続するときのポート。
+/// - placements：配置定義の台帳。定義の実体は spec_json に JSON で持つ
+///   （項目が増えるフェーズ2の間は、列を増やすより JSON で育てるほうが素直なため）。
+const SCHEMA_V2: &str = "
+ALTER TABLE nodes ADD COLUMN agent_port INTEGER NOT NULL DEFAULT 47610;
+
+CREATE TABLE placements (
+  id            INTEGER PRIMARY KEY,
+  node_id       INTEGER NOT NULL REFERENCES nodes(id),
+  name          TEXT NOT NULL,
+  spec_json     TEXT NOT NULL,
+  desired_state TEXT NOT NULL DEFAULT 'running',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  UNIQUE (node_id, name)
+);
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +453,7 @@ mod tests {
                 image: "nginx:1.27".to_string(),
                 state: "running".to_string(),
             }],
+            agent_port: 47610,
         }
     }
 
@@ -328,6 +482,78 @@ mod tests {
         let nodes = ledger.list_nodes()?;
         assert_eq!(nodes[0].cert_serial.as_deref(), Some("12345"));
         assert_eq!(nodes[0].cpu_cores, Some(4));
+        Ok(())
+    }
+
+    /// エージェントの待ち受けポートが報告→台帳→読み戻しで往復することを確かめる。
+    #[test]
+    fn agent_port_roundtrip() -> Result<()> {
+        let mut ledger = Ledger::open_in_memory()?;
+        let mut report = sample_report();
+        report.agent_port = 47611;
+        ledger.upsert_node_report(&report)?;
+        let node = ledger.get_node("node-a")?.expect("ノードがあるはずです");
+        assert_eq!(node.agent_port, 47611);
+        Ok(())
+    }
+
+    /// 配置の作成→読み戻し→状態更新→削除が一通りできることを確かめる。
+    #[test]
+    fn placement_roundtrip() -> Result<()> {
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        let spec = ContainerSpec {
+            name: "web".to_string(),
+            image: "nginx:1.27".to_string(),
+            command: None,
+            env: vec!["MODE=test".to_string()],
+            ports: vec![],
+            volumes: vec![],
+            restart_policy: Some("unless-stopped".to_string()),
+            memory_bytes: Some(64 * 1024 * 1024),
+            nano_cpus: None,
+        };
+        let created = ledger.create_placement("node-a", &spec)?;
+        assert_eq!(created.node_name, "node-a");
+        assert_eq!(created.spec.image, "nginx:1.27");
+        assert_eq!(created.spec.env, vec!["MODE=test".to_string()]);
+        assert_eq!(created.desired_state, "running");
+
+        // 同じノード・同じ名前で作り直すと、定義が差し替わって 1 件のままになる。
+        let mut spec2 = spec.clone();
+        spec2.image = "nginx:1.28".to_string();
+        let replaced = ledger.create_placement("node-a", &spec2)?;
+        assert_eq!(replaced.id, created.id);
+        assert_eq!(ledger.list_placements()?.len(), 1);
+
+        ledger.set_placement_desired_state(created.id, "stopped")?;
+        assert_eq!(
+            ledger.get_placement(created.id)?.unwrap().desired_state,
+            "stopped"
+        );
+
+        ledger.delete_placement(created.id)?;
+        assert!(ledger.get_placement(created.id)?.is_none());
+        assert!(ledger.list_placements()?.is_empty());
+        Ok(())
+    }
+
+    /// 台帳に無いノードへの配置はエラーになることを確かめる。
+    #[test]
+    fn placement_requires_known_node() -> Result<()> {
+        let mut ledger = Ledger::open_in_memory()?;
+        let spec = ContainerSpec {
+            name: "web".to_string(),
+            image: "nginx:1.27".to_string(),
+            command: None,
+            env: vec![],
+            ports: vec![],
+            volumes: vec![],
+            restart_policy: None,
+            memory_bytes: None,
+            nano_cpus: None,
+        };
+        assert!(ledger.create_placement("no-such-node", &spec).is_err());
         Ok(())
     }
 

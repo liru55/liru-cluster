@@ -94,6 +94,19 @@ impl ControllerConfig {
     pub fn server_key_path(&self) -> PathBuf {
         self.state_dir.join("server.key")
     }
+
+    /// コントローラがエージェントへ接続するときに使うクライアント証明書（PEM）のパス。
+    ///
+    /// サーバ証明書とは用途（EKU）が違うため分けて持つ。
+    /// CN は `liru-controller` で、エージェント側はこの名前で接続元を識別する。
+    pub fn client_cert_path(&self) -> PathBuf {
+        self.state_dir.join("client.crt")
+    }
+
+    /// コントローラのクライアント鍵（PEM）のパス。0600 で置く前提。
+    pub fn client_key_path(&self) -> PathBuf {
+        self.state_dir.join("client.key")
+    }
 }
 
 impl AgentConfig {

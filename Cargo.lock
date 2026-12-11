@@ -359,6 +359,7 @@ name = "liru-cluster-common"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rcgen",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -367,6 +368,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "x509-parser",
 ]
 
 [[package]]

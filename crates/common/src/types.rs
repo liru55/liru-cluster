@@ -28,6 +28,16 @@ pub struct NodeReport {
     pub disk_free_bytes: u64,
     /// そのノードで Docker が把握しているコンテナの一覧。
     pub containers: Vec<ContainerInfo>,
+    /// エージェントの待ち受けポート。コントローラが操作で接続するときに使う。
+    ///
+    /// 旧版エージェントの報告には含まれないため、欠けた場合は既定値 47610 とみなす。
+    #[serde(default = "default_agent_port")]
+    pub agent_port: u16,
+}
+
+/// エージェント待ち受けポートの既定値（設定ファイルの既定値と揃える）。
+fn default_agent_port() -> u16 {
+    47610
 }
 
 /// コンテナ 1 件分の情報。Docker Engine API の応答から抜き出した最小集合。
@@ -72,4 +82,119 @@ pub struct NodeRecord {
     pub cert_serial: Option<String>,
     /// 最終報告時刻（RFC 3339、UTC）。
     pub last_seen_at: Option<String>,
+    /// エージェントの待ち受けポート（操作系の接続先）。
+    pub agent_port: u16,
+}
+
+/// コンテナの配置定義（DESIGN.md 第4節）。
+///
+/// 「どのイメージで、どの設定のコンテナを置くか」を表す。
+/// コントローラが台帳に保持し、エージェントが Docker 上へ実体化する。
+/// ノードの指定は配置（[`PlacementRecord`]）側が持ち、定義自体はノードに依存しない。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ContainerSpec {
+    /// コンテナ名。配置先ノードの中で一意。
+    /// Docker の名前規則（英数字で始まり、英数字・`_`・`.`・`-` が続く）に合わせる。
+    pub name: String,
+    /// イメージ名（`name:tag` 形式）。
+    pub image: String,
+    /// 起動コマンドの上書き。`None` ならイメージの既定コマンドを使う。
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
+    /// 環境変数（`KEY=VALUE` 形式の文字列一覧）。
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// ポート公開の設定。
+    #[serde(default)]
+    pub ports: Vec<PortBinding>,
+    /// ボリューム／バインドマウントの設定。
+    #[serde(default)]
+    pub volumes: Vec<VolumeMount>,
+    /// 再起動ポリシー（`no` / `always` / `unless-stopped` / `on-failure`）。
+    /// `None` なら Docker の既定（再起動しない）。
+    #[serde(default)]
+    pub restart_policy: Option<String>,
+    /// メモリ上限（バイト）。`None` なら制限なし。
+    #[serde(default)]
+    pub memory_bytes: Option<u64>,
+    /// CPU 上限（NanoCpus。1_000_000_000 = 1 CPU）。`None` なら制限なし。
+    #[serde(default)]
+    pub nano_cpus: Option<u64>,
+}
+
+/// ポート公開 1 件分。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PortBinding {
+    /// ホスト側で待ち受ける IP。`None` なら全インターフェース。
+    #[serde(default)]
+    pub host_ip: Option<String>,
+    /// ホスト側ポート。`None` なら Docker が自動で割り当てる。
+    #[serde(default)]
+    pub host_port: Option<u16>,
+    /// コンテナ側ポート。
+    pub container_port: u16,
+    /// プロトコル（`tcp` / `udp`）。省略時は `tcp`。
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
+}
+
+/// ポートのプロトコルの既定値。
+fn default_protocol() -> String {
+    "tcp".to_string()
+}
+
+/// ボリューム／バインドマウント 1 件分。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VolumeMount {
+    /// マウント元（Docker ボリューム名、またはホスト側の絶対パス）。
+    pub source: String,
+    /// コンテナ内のマウント先（絶対パス）。
+    pub target: String,
+    /// 読み取り専用にするか。
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// 台帳に記録された配置 1 件分。
+///
+/// 「どのノードに、どの定義のコンテナを、どういう状態で置くか」を表す。
+/// `GET /api/placements` とコントローラ CLI の一覧表示で使う。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlacementRecord {
+    /// 台帳上の ID。
+    pub id: i64,
+    /// 配置先ノード名。
+    pub node_name: String,
+    /// 配置定義。
+    pub spec: ContainerSpec,
+    /// 望ましい状態（`running` / `stopped`）。
+    /// 削除は配置そのものを消すため、ここには現れない。
+    pub desired_state: String,
+    /// 作成時刻（RFC 3339、UTC）。
+    pub created_at: String,
+    /// 更新時刻（RFC 3339、UTC）。
+    pub updated_at: String,
+}
+
+/// 配置の作成リクエスト（コントローラ API 用）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CreatePlacementRequest {
+    /// 配置先ノード名。
+    pub node: String,
+    /// 配置定義。
+    pub spec: ContainerSpec,
+}
+
+/// コンテナ名が Docker の名前規則に合っているか。
+///
+/// 名前はエージェント側で Docker API のパスに埋めるため、規則外の文字
+/// （特に `/`）を弾くことが、そのままパス注入の防止になる。
+/// コントローラ（受け付け時）とエージェント（実行時）の両方で確認する。
+pub fn valid_container_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
