@@ -12,6 +12,7 @@
 //!   コントローラ側のリトライで二重に作られる事故を防ぐため。
 
 use anyhow::{anyhow, Context, Result};
+use base64::Engine as _;
 use liru_cluster_common::types::{valid_container_name, ContainerInfo, ContainerSpec};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -84,6 +85,9 @@ pub fn create_body(spec: &ContainerSpec) -> serde_json::Value {
             serde_json::json!({ "Name": policy }),
         );
     }
+    if let Some(mode) = &spec.network_mode {
+        host_config.insert("NetworkMode".to_string(), serde_json::json!(mode));
+    }
     if let Some(memory) = spec.memory_bytes {
         host_config.insert("Memory".to_string(), serde_json::json!(memory));
     }
@@ -94,6 +98,68 @@ pub fn create_body(spec: &ContainerSpec) -> serde_json::Value {
         body.insert("HostConfig".to_string(), serde_json::Value::Object(host_config));
     }
     serde_json::Value::Object(body)
+}
+
+/// docker CLI の config（`docker login` の結果）を読む場所。
+///
+/// エージェントは root で動くため、既定は root の config。
+/// 別の場所を使う場合は環境変数 `LIRU_DOCKER_CONFIG` で差し替える。
+fn docker_config_path() -> String {
+    std::env::var("LIRU_DOCKER_CONFIG")
+        .unwrap_or_else(|_| "/root/.docker/config.json".to_string())
+}
+
+/// イメージのレジストリ向け `X-Registry-Auth` ヘッダ値を組み立てる。
+///
+/// docker config を読み、イメージ名のレジストリ部に合う `auths` エントリが
+/// あれば、その資格情報を Engine API の形式（JSON を base64 化したもの）で
+/// 返す。config が無い・該当が無ければ `None`（公開レジストリ向け）。
+fn registry_auth_header(image_name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(docker_config_path()).ok()?;
+    registry_auth_from_config(&text, image_name)
+}
+
+/// `registry_auth_header` の純粋部（テスト対象）。
+///
+/// 資格情報の値そのものは戻り値（ヘッダ）の中にだけ現れ、ログには出ない。
+fn registry_auth_from_config(config_json: &str, image_name: &str) -> Option<String> {
+    // イメージ名の先頭要素がレジストリホストなのは、それが `.` か `:`
+    // を含むか `localhost` のときだけ（Docker の規則）。
+    let first = image_name.split('/').next()?;
+    if !(first.contains('.') || first.contains(':') || first == "localhost") {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct DockerConfig {
+        auths: std::collections::HashMap<String, AuthEntry>,
+    }
+    #[derive(Deserialize)]
+    struct AuthEntry {
+        auth: Option<String>,
+    }
+    let config: DockerConfig = serde_json::from_str(config_json).ok()?;
+    // config 側のキーは `https://` 付きや末尾スラッシュ付きのことがある。
+    let entry = config.auths.iter().find(|(key, _)| {
+        let normalized = key
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        normalized == first
+    })?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(entry.1.auth.as_ref()?)
+        .ok()?;
+    let decoded = String::from_utf8(decoded).ok()?;
+    let (username, password) = decoded.split_once(':')?;
+    let payload = serde_json::json!({
+        "username": username,
+        "password": password,
+        "serveraddress": first,
+    });
+    Some(
+        base64::engine::general_purpose::URL_SAFE
+            .encode(payload.to_string().as_bytes()),
+    )
 }
 
 /// イメージ文字列を（名前, タグ）に分ける。タグが無ければ `latest`。
@@ -127,6 +193,19 @@ async fn docker_request(
     path: &str,
     body: Option<&serde_json::Value>,
 ) -> Result<(u16, Vec<u8>)> {
+    docker_request_with_headers(method, path, body, &[]).await
+}
+
+/// 追加ヘッダ付きで Docker Engine API へリクエストを送る。
+///
+/// レジストリ認証（`X-Registry-Auth`）のように、呼び出しごとに
+/// ヘッダを足す必要がある経路のために分けてある。
+async fn docker_request_with_headers(
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    extra_headers: &[(String, String)],
+) -> Result<(u16, Vec<u8>)> {
     let mut stream = UnixStream::connect(DOCKER_SOCKET)
         .await
         .context("Docker ソケットへ接続できません")?;
@@ -134,11 +213,16 @@ async fn docker_request(
         Some(value) => serde_json::to_vec(value).context("リクエスト JSON の生成に失敗しました")?,
         None => Vec::new(),
     };
+    let mut extra = String::new();
+    for (name, value) in extra_headers {
+        extra.push_str(&format!("{}: {}\r\n", name, value));
+    }
     let request = format!(
-        "{} {} HTTP/1.1\r\nhost: docker\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "{} {} HTTP/1.1\r\nhost: docker\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{}connection: close\r\n\r\n",
         method,
         path,
-        body_bytes.len()
+        body_bytes.len(),
+        extra
     );
     stream.write_all(request.as_bytes()).await?;
     stream.write_all(&body_bytes).await?;
@@ -271,7 +355,15 @@ pub async fn ensure_image(image: &str) -> Result<()> {
         query_encode(&name),
         query_encode(&tag)
     );
-    let (status, body) = docker_request("POST", &path, None).await?;
+    // 認証付きレジストリからは、資格情報を X-Registry-Auth で渡さないと
+    // pull できない（Engine API は CLI の config を自動では読まない）。
+    // 資格情報は docker login が残した config.json から読み、値自体は
+    // ログにもエラーにも出さない。
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(auth) = registry_auth_header(&name) {
+        headers.push(("X-Registry-Auth".to_string(), auth));
+    }
+    let (status, body) = docker_request_with_headers("POST", &path, None, &headers).await?;
     if status != 200 {
         return Err(docker_error(status, &body));
     }
@@ -454,6 +546,7 @@ mod tests {
             restart_policy: Some("unless-stopped".to_string()),
             memory_bytes: Some(64 * 1024 * 1024),
             nano_cpus: Some(500_000_000),
+            network_mode: None,
             publish: None,
         }
     }
@@ -490,6 +583,7 @@ mod tests {
             ports: vec![],
             volumes: vec![],
             restart_policy: None,
+            network_mode: None,
             memory_bytes: None,
             nano_cpus: None,
             publish: None,
@@ -512,6 +606,41 @@ mod tests {
         assert!(!valid_container_name("a/b"));
         assert!(!valid_container_name("../etc"));
         assert!(!valid_container_name("a b"));
+    }
+
+    /// ネットワークモード指定が HostConfig へ写ることを確かめる。
+    #[test]
+    fn create_body_includes_network_mode() {
+        let mut spec = sample_spec();
+        assert!(create_body(&spec)["HostConfig"].get("NetworkMode").is_none());
+        spec.network_mode = Some("host".to_string());
+        assert_eq!(create_body(&spec)["HostConfig"]["NetworkMode"], "host");
+    }
+
+    /// レジストリ認証ヘッダ: docker config の auths から組み立てる。
+    #[test]
+    fn registry_auth_from_config_builds_header() {
+        // "user:pass" の base64 は dXNlcjpwYXNz。
+        let config = r#"{"auths":{"100.0.0.1:47640":{"auth":"dXNlcjpwYXNz"}}}"#;
+        let header = registry_auth_from_config(config, "100.0.0.1:47640/liru/app")
+            .expect("該当エントリがあるのでヘッダが組み立つはず");
+        let decoded = base64::engine::general_purpose::URL_SAFE
+            .decode(header.as_bytes())
+            .expect("base64 として読めるはず");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&decoded).expect("JSON として読めるはず");
+        assert_eq!(payload["username"], "user");
+        assert_eq!(payload["password"], "pass");
+        assert_eq!(payload["serveraddress"], "100.0.0.1:47640");
+        // https 付きキーでも一致する。
+        let config2 = r#"{"auths":{"https://100.0.0.1:47640":{"auth":"dXNlcjpwYXNz"}}}"#;
+        assert!(registry_auth_from_config(config2, "100.0.0.1:47640/liru/app").is_some());
+        // レジストリ部の無いイメージ（Docker Hub 短縮形）には付けない。
+        assert!(registry_auth_from_config(config, "liru/app").is_none());
+        // 該当エントリが無ければ付けない。
+        assert!(registry_auth_from_config(config, "example.com/app").is_none());
+        // 壊れた config は無視する。
+        assert!(registry_auth_from_config("not json", "100.0.0.1:47640/app").is_none());
     }
 
     /// ログフレームの除去（正常系）と、形式外入力の素通しを確かめる。

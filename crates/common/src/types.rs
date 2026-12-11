@@ -125,6 +125,14 @@ pub struct ContainerSpec {
     /// `None` なら Docker の既定（再起動しない）。
     #[serde(default)]
     pub restart_policy: Option<String>,
+    /// ネットワークモード（`host` 等）。`None` なら Docker の既定（bridge）。
+    ///
+    /// ホストの Tailscale IP へ直接 bind する設計のサービス（bind 先を
+    /// 検査するものを含む）を載せるために使う。`host` の場合、ポート
+    /// 公開は Docker 側で無視されるため、待ち受けはアプリ自身の
+    /// bind 設定がそのまま効く。
+    #[serde(default)]
+    pub network_mode: Option<String>,
     /// メモリ上限（バイト）。`None` なら制限なし。
     #[serde(default)]
     pub memory_bytes: Option<u64>,
@@ -781,6 +789,7 @@ mod publish_tests {
             restart_policy: None,
             memory_bytes: None,
             nano_cpus: None,
+            network_mode: None,
             publish: None,
         };
         assert_eq!(

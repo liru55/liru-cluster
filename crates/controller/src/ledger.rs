@@ -943,6 +943,7 @@ mod tests {
             restart_policy: Some("unless-stopped".to_string()),
             memory_bytes: Some(64 * 1024 * 1024),
             nano_cpus: None,
+            network_mode: None,
             publish: None,
         };
         let created = ledger.create_placement("node-a", &spec)?;
@@ -982,6 +983,7 @@ mod tests {
             ports: vec![],
             volumes: vec![],
             restart_policy: None,
+            network_mode: None,
             memory_bytes: None,
             nano_cpus: None,
             publish: None,
@@ -1117,6 +1119,7 @@ mod tests {
                 read_only: false,
             }],
             restart_policy: None,
+            network_mode: None,
             memory_bytes: None,
             nano_cpus: None,
             publish: None,

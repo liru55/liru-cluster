@@ -1,0 +1,1 @@
+{"command":["httpd","-f","-p","4186","-h","/www"],"image":"100.76.253.85:47640/liru/busybox:1.38","memory_bytes":67108864,"name":"rail-status-web","ports":[{"container_port":4186,"host_ip":"100.104.42.16","host_port":4186,"protocol":"tcp"}],"restart_policy":"unless-stopped","volumes":[{"read_only":true,"source":"cluster:rail-status-web","target":"/www"}]}

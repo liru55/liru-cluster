@@ -1,0 +1,1 @@
+{"command":["httpd","-f","-p","4190","-h","/www"],"image":"100.76.253.85:47640/liru/busybox:1.38","memory_bytes":67108864,"name":"dt-web","ports":[{"container_port":4190,"host_ip":"100.66.39.13","host_port":4190,"protocol":"tcp"}],"restart_policy":"unless-stopped","volumes":[{"read_only":true,"source":"cluster:dt-web","target":"/www"}]}
