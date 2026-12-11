@@ -107,15 +107,51 @@ async fn docker_get(path: &str) -> Result<String> {
     stream.flush().await?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await?;
-    let text = String::from_utf8_lossy(&raw);
-    let body_start = text
-        .find("\r\n\r\n")
+    let header_end = find_bytes(&raw, b"\r\n\r\n")
         .map(|pos| pos + 4)
         .context("Docker 応答の形式が不正です")?;
-    let body = &text[body_start..];
-    // chunked 応答の場合はそのままでは JSON にならないため、失敗として扱う。
-    // （Docker の無版 GET は通常 Content-Length 応答を返す。）
-    Ok(body.to_string())
+    let headers = String::from_utf8_lossy(&raw[..header_end]).to_lowercase();
+    let body = &raw[header_end..];
+    // `/containers/json` 等は Transfer-Encoding: chunked で返るため、
+    // chunked の場合はデコードしてから返す（実測：Docker 26.1.5）。
+    if headers.contains("transfer-encoding: chunked") {
+        let decoded = decode_chunked(body).context("chunked 応答のデコードに失敗しました")?;
+        return Ok(String::from_utf8_lossy(&decoded).into_owned());
+    }
+    Ok(String::from_utf8_lossy(body).into_owned())
+}
+
+/// バイト列の中から部分列の開始位置を探す。
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// HTTP chunked 転送符号をデコードする。
+///
+/// 各チャンクは「16進サイズ（;以降の拡張は無視）CRLF データ CRLF」の並びで、
+/// サイズ 0 のチャンクで終わる。
+fn decode_chunked(data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = data;
+    loop {
+        let line_end = find_bytes(rest, b"\r\n").context("チャンクサイズ行がありません")?;
+        let size_text = String::from_utf8_lossy(&rest[..line_end]);
+        let size_text = size_text.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .with_context(|| format!("チャンクサイズが不正です: {size_text}"))?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if rest.len() < size + 2 {
+            anyhow::bail!("チャンクデータが不足しています");
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..]; // データ本体＋末尾の CRLF を読み飛ばす
+    }
+    Ok(out)
 }
 
 /// Docker の版数とコンテナ一覧を集める。失敗時は（None, 空）で返す。
