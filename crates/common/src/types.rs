@@ -38,6 +38,12 @@ pub struct NodeReport {
     /// 旧版エージェントの報告には含まれないため、欠けた場合は空とみなす。
     #[serde(default)]
     pub volumes: Vec<VolumeInfo>,
+    /// シャードボリュームのシャード状態報告（フェーズ3後半）。
+    ///
+    /// 主ノードのエージェントだけが、そのボリュームの全シャード分を送る。
+    /// 旧版エージェントの報告には含まれないため、欠けた場合は空とみなす。
+    #[serde(default)]
+    pub shard_volumes: Vec<ShardVolumeReport>,
 }
 
 /// エージェント待ち受けポートの既定値（設定ファイルの既定値と揃える）。
@@ -317,6 +323,16 @@ pub struct TempMountInfo {
     pub read_only: bool,
 }
 
+/// ボリュームの実体の方式：ノード内 LUKS（単純配置）。
+pub const VOLUME_KIND_LOCAL: &str = "local";
+/// ボリュームの実体の方式：シャード層（512KiB シャード＋ミラー＋FUSE 提示）。
+pub const VOLUME_KIND_SHARD: &str = "shard";
+
+/// ボリューム方式の既定値（旧データ互換用）。
+fn default_volume_kind() -> String {
+    VOLUME_KIND_LOCAL.to_string()
+}
+
 /// 台帳に記録されたボリューム 1 件分。
 ///
 /// `GET /api/volumes` とコントローラ CLI、クラスタビューで使う。
@@ -327,11 +343,15 @@ pub struct VolumeRecord {
     pub id: i64,
     /// ボリューム名。
     pub name: String,
+    /// 実体の方式（`local` = LUKS 単純配置 / `shard` = シャード層）。
+    /// 旧版の応答には含まれないため、欠けた場合は `local` とみなす。
+    #[serde(default = "default_volume_kind")]
+    pub kind: String,
     /// 容量（バイト）。
     pub size_bytes: Option<u64>,
     /// 実体のあるノード名。未配置なら `None`。
     pub node_name: Option<String>,
-    /// 複製先ノード名（将来のミラー用。今は常に `None`）。
+    /// 複製先ノード名（シャード方式でミラーありの場合に付く）。
     pub replica_node_name: Option<String>,
     /// 暗号化キーの識別子。鍵そのものは台帳に入れない。
     pub encryption_key_id: Option<String>,
@@ -358,11 +378,30 @@ pub struct CreateVolumeRequest {
     /// ボリューム名。
     pub name: String,
     /// 容量（バイト）。
+    /// `local` では実体の大きさ、`shard` では論理容量の上限（クォータ）。
     pub size_bytes: u64,
     /// 配置先ノード名。`None` ならコントローラが配置を決める
     /// （空き容量と既存ボリュームの予約量から、単純に一番余裕のあるノード）。
     #[serde(default)]
     pub node: Option<String>,
+    /// 実体の方式（`local` / `shard`）。省略時は `local`。
+    #[serde(default = "default_volume_kind")]
+    pub kind: String,
+    /// ミラー（正本2つ）を持つか（`shard` のみ。DESIGN.md 第5.2節、
+    /// 2026-12-11 12:02 の決定でボリュームごとに選べる）。
+    /// 既定は `true`（ミラーあり）。`false` は正本1つで、容量を稼ぐ代わりに
+    /// 修復対象を持たない（台帳のシャード状態は `none` になる）。
+    #[serde(default = "default_mirror")]
+    pub mirror: bool,
+    /// 複製先ノード名（`shard` かつミラーありのみ）。`None` なら
+    /// コントローラが決める（主ノード以外で一番余裕のあるノード）。
+    #[serde(default)]
+    pub replica_node: Option<String>,
+}
+
+/// ミラーの既定値（あり）。
+fn default_mirror() -> bool {
+    true
 }
 
 /// コントローラ→エージェントのボリューム作成指示。
@@ -393,6 +432,176 @@ pub struct VolumeMountRequest {
     /// 読み取り専用でマウントするか。
     /// 書き込みマウントは、使用中（稼働中コンテナが掴んでいる）場合は拒否される。
     pub read_only: bool,
+}
+
+/// シャードの大きさ（バイト）。DESIGN.md 第5.2節（2026-12-11、リルの判断）。
+///
+/// ボリュームの実体はこの単位で切り、配置・複製・修復・暗号化の単位を揃える。
+pub const SHARD_SIZE_BYTES: u64 = 512 * 1024;
+
+/// シャード層で相手ノードを指す情報（エージェント同士の接続先）。
+///
+/// 主ノードと複製ノードは、お互いのこの情報を持って直接やり取りする
+/// （データ経路にコントローラを挟まない。認証はノード証明書の CN 突合）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardPeer {
+    /// ノード名（証明書 CN と突き合わせる）。
+    pub name: String,
+    /// Tailscale 上の IP アドレス。
+    pub tailscale_ip: String,
+    /// エージェントの待ち受けポート。
+    pub agent_port: u16,
+}
+
+/// コントローラ→主ノードエージェントのシャードボリューム作成指示。
+///
+/// `key_b64` はボリュームのデータ鍵（Base64）。mTLS 越しにだけ渡し、
+/// エージェントはディスクへ保存しない（LUKS と同じ約束）。
+/// `replica` があれば、そのノードへシャードを複製する。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardCreateOp {
+    /// ボリューム名。
+    pub name: String,
+    /// 論理容量の上限（バイト）。
+    pub size_bytes: u64,
+    /// データ鍵（Base64）。
+    pub key_b64: Option<String>,
+    /// 複製先ノード。`None` なら複製なし（縮退した作りにはしない想定だが、
+    /// 型としては許す）。
+    #[serde(default)]
+    pub replica: Option<ShardPeer>,
+}
+
+/// コントローラ→複製ノードエージェントのシャードボリューム受け入れ指示。
+///
+/// 複製ノードは暗号化済みシャードをそのまま保持するだけで、データ鍵は
+/// 受け取らない（復号できるのは主ノードと、昇格後のコントローラだけ）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardReplicaCreateOp {
+    /// ボリューム名。
+    pub name: String,
+    /// 論理容量の上限（バイト）。置き場の目安として持つ。
+    pub size_bytes: u64,
+    /// 主ノード（シャードの送り元。受け入れ側の認証に使う）。
+    pub primary: ShardPeer,
+}
+
+/// シャード 1 個の配送（主ノード→複製ノード）。
+///
+/// `data_b64` は暗号化済みシャード実体（ノンス＋暗号文）そのもの。
+/// 複製ノードは中身を読めないまま保存する。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardChunkPut {
+    /// ファイル識別子（マニフェスト内の連番）。
+    pub file_id: u64,
+    /// ファイル内シャード番号（0 始まり）。
+    pub index: u64,
+    /// 暗号化済みシャード実体（Base64）。
+    pub data_b64: String,
+}
+
+/// シャード削除の指示（主ノード→複製ノード）。
+///
+/// `index` が `None` なら、そのファイルの全シャードを消す。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShardChunkDelete {
+    /// ファイル識別子。
+    pub file_id: u64,
+    /// ファイル内シャード番号。`None` はファイル全体。
+    #[serde(default)]
+    pub index: Option<u64>,
+}
+
+/// 複製ノードが保持しているシャード 1 個分（一覧応答用）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardHeldChunk {
+    /// ファイル識別子。
+    pub file_id: u64,
+    /// ファイル内シャード番号。
+    pub index: u64,
+    /// 実体の SHA-256（16 進）。主ノードのマニフェストと突き合わせて
+    /// 同期済みかどうかを判定する。
+    pub hash: String,
+}
+
+/// 複製ノードのシャード保持一覧（修復計画の材料）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardListResponse {
+    /// 保持しているシャードの一覧。
+    pub chunks: Vec<ShardHeldChunk>,
+    /// 保持している暗号化マニフェストの SHA-256（16 進）。無ければ `None`。
+    pub manifest_hash: Option<String>,
+}
+
+/// エージェントが報告するシャード 1 個分の状態。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardReportEntry {
+    /// ファイルのパス（ボリューム内の絶対パス表記）。
+    pub file_path: String,
+    /// ファイル識別子。
+    pub file_id: u64,
+    /// ファイル内シャード番号。
+    pub index: u64,
+    /// シャードの版（書き込むたびに増える）。
+    pub version: u64,
+    /// 複製の状態（`synced` = 複製と一致 / `pending` = 未配送・不一致 /
+    /// `none` = 複製先が無い）。
+    pub replica_state: String,
+}
+
+/// エージェントが報告する、シャードボリューム 1 件分のシャード状態。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardVolumeReport {
+    /// ボリューム名。
+    pub volume: String,
+    /// このノードの役割（`primary` / `replica`）。
+    pub role: String,
+    /// シャード状態の一覧。主ノードだけが全件を送る。
+    pub entries: Vec<ShardReportEntry>,
+}
+
+/// 台帳に記録されたシャード 1 個分（一覧表示用）。
+///
+/// `GET /api/volumes/{id}/shards` とコントローラ CLI で使う。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardRecord {
+    /// ボリュームの台帳 ID。
+    pub volume_id: i64,
+    /// ボリューム名。
+    pub volume_name: String,
+    /// ファイルのパス。
+    pub file_path: String,
+    /// ファイル識別子。
+    pub file_id: i64,
+    /// ファイル内シャード番号。
+    pub index: i64,
+    /// シャードの版。
+    pub version: i64,
+    /// 主ノード名。
+    pub primary_node_name: Option<String>,
+    /// 複製ノード名。
+    pub replica_node_name: Option<String>,
+    /// 複製の状態（`synced` / `pending` / `none`）。
+    pub replica_state: String,
+    /// 更新時刻（RFC 3339、UTC）。
+    pub updated_at: String,
+}
+
+/// 鍵ストアの複製（マスター→スレーブ）。
+///
+/// ボリューム鍵の保管庫（マスター鍵＋ラップ済み鍵ストア）を、台帳複製と
+/// 同じ mTLS チャネルでスレーブへ届ける（PHASE1.md「鍵の置き場」）。
+/// これが無いと、昇格したスレーブは既存ボリュームの鍵を開けない。
+/// 中身はファイルの保存形式のまま送る（マスター鍵ファイルは Base64 文字列、
+/// 鍵ストアは JSON 文字列）。平文のデータ鍵はどちらにも含まれない
+/// （鍵ストアの中身はラップ済みだけ）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KeyStoreBundle {
+    /// マスター鍵ファイルの中身（Base64 文字列、そのまま）。
+    pub master_key_b64: String,
+    /// 鍵ストアファイルの中身（JSON 文字列）。ファイルがまだ無い場合は `None`。
+    #[serde(default)]
+    pub key_store_text: Option<String>,
 }
 
 /// ボリュームのデータ鍵から LUKS のパスフレーズ表現を作る。

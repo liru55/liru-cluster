@@ -37,9 +37,10 @@ use std::time::Duration;
 use liru_cluster_common::config::ControllerConfig;
 use liru_cluster_common::http;
 use liru_cluster_common::identity::CONTROLLER_NAME;
-use liru_cluster_common::types::{KeyBundle, SnapshotData, WalChunk};
+use liru_cluster_common::types::{KeyBundle, KeyStoreBundle, SnapshotData, WalChunk};
 
 use crate::ca;
+use crate::keys::KeyStore;
 use crate::ledger::Ledger;
 
 /// 配送ループの 1 回分の判断。
@@ -105,6 +106,8 @@ struct Shipper {
     shipped_offset: u64,
     /// 次回はスナップショットで再同期すべきか。
     force_snapshot: bool,
+    /// 配送済みの鍵束（JSON 文字列）。内容が変わったら送り直す。
+    shipped_keystore_json: Option<String>,
 }
 
 /// 配送ループ本体。マスターの `serve` から tokio タスクとして起動する。
@@ -113,6 +116,7 @@ struct Shipper {
 /// マスター本来の処理（報告の受け付けや配置操作）は止めない。
 pub async fn run_shipper(
     ledger: Arc<Mutex<Ledger>>,
+    keys: Arc<Mutex<KeyStore>>,
     client_tls: Arc<rustls::ClientConfig>,
     config: ControllerConfig,
 ) {
@@ -120,12 +124,13 @@ pub async fn run_shipper(
         generation: 0,
         shipped_offset: 0,
         force_snapshot: true,
+        shipped_keystore_json: None,
     };
     let interval = Duration::from_secs(config.replication_interval_secs.max(1));
     let mut ticker = tokio::time::interval(interval);
     loop {
         ticker.tick().await;
-        if let Err(err) = shipper.tick(&ledger, &client_tls, &config).await {
+        if let Err(err) = shipper.tick(&ledger, &keys, &client_tls, &config).await {
             eprintln!(
                 "liru-cluster-controller: レプリケーション配送に失敗しました: {:#}",
                 err
@@ -139,9 +144,14 @@ impl Shipper {
     async fn tick(
         &mut self,
         ledger: &Arc<Mutex<Ledger>>,
+        keys: &Arc<Mutex<KeyStore>>,
         client_tls: &Arc<rustls::ClientConfig>,
         config: &ControllerConfig,
     ) -> Result<()> {
+        // 鍵束（ボリューム鍵ストア）は台帳とは独立に、内容が変わった
+        // ときだけ送る。初回は必ず送る（スレーブ側の初期状態を揃える）。
+        self.ship_keystore_if_changed(keys, client_tls, config)
+            .await?;
         let wal_size = file_len(&config.ledger_wal_path());
         match plan_ship(
             wal_size,
@@ -231,6 +241,38 @@ impl Shipper {
                 Ok(())
             }
         }
+    }
+}
+
+impl Shipper {
+    /// 鍵束の内容が前回配送分から変わっていたら、スレーブへ送る。
+    ///
+    /// 鍵束には平文のデータ鍵は含まれない（マスター鍵とラップ済み鍵のみ）。
+    /// 配送は冪等で、失敗したら次回また送り直す。
+    async fn ship_keystore_if_changed(
+        &mut self,
+        keys: &Arc<Mutex<KeyStore>>,
+        client_tls: &Arc<rustls::ClientConfig>,
+        config: &ControllerConfig,
+    ) -> Result<()> {
+        let bundle = {
+            let guard = keys.lock().expect("鍵ストアロックが壊れています");
+            guard.export_bundle()?
+        };
+        let json = serde_json::to_string(&bundle).context("鍵束の JSON 化に失敗しました")?;
+        if self.shipped_keystore_json.as_deref() == Some(json.as_str()) {
+            return Ok(());
+        }
+        let status = post_to_slave(client_tls, config, "/api/replication/keystore", &bundle)
+            .await?;
+        if status != 200 {
+            return Err(anyhow::anyhow!(
+                "スレーブが鍵束配送にステータス {} を返しました",
+                status
+            ));
+        }
+        self.shipped_keystore_json = Some(json);
+        Ok(())
     }
 }
 
@@ -402,6 +444,15 @@ impl ReplicaStore {
         Ok(())
     }
 
+    /// ボリューム鍵ストアの鍵束を適用する（マスター鍵＋鍵ストアを 0600 で置く）。
+    ///
+    /// 昇格したスレーブが既存ボリュームを開けるようにするための複製。
+    /// 検証は [`crate::keys::write_keystore_bundle`] 側で行う。
+    pub fn apply_keystore(&self, bundle: &KeyStoreBundle) -> Result<()> {
+        let _guard = self.inner.lock().expect("複製ロックが壊れています");
+        crate::keys::write_keystore_bundle(&self.config, bundle)
+    }
+
     /// 複製台帳の一時コピーを開き、読み取り処理を行う。
     ///
     /// 本体ファイルへ直接接続を開かないための措置（モジュール冒頭の説明参照）。
@@ -544,6 +595,7 @@ mod tests {
             }],
             agent_port: 47610,
             volumes: vec![],
+            shard_volumes: vec![],
         }
     }
 

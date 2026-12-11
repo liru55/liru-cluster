@@ -22,8 +22,13 @@ const DOCKER_SOCKET: &str = "/var/run/docker.sock";
 pub async fn collect_report(
     config: &liru_cluster_common::config::AgentConfig,
     tailscale_ip: &str,
+    shards: &crate::shard::ShardManager,
 ) -> Result<NodeReport> {
     let (docker_version, containers) = docker_info().await;
+    // ボリューム一覧は LUKS 方式とシャード方式を合体させる（台帳側は
+    // 名前で突き合わせるため、方式の違いはここで吸収する）。
+    let mut volumes = crate::volume::list_volumes(config);
+    volumes.extend(shards.volume_infos());
     Ok(NodeReport {
         name: config.name.clone(),
         tailscale_ip: tailscale_ip.to_string(),
@@ -34,7 +39,8 @@ pub async fn collect_report(
         disk_free_bytes: disk_stat().1,
         containers,
         agent_port: config.port,
-        volumes: crate::volume::list_volumes(config),
+        volumes,
+        shard_volumes: shards.shard_reports(),
     })
 }
 

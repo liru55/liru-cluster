@@ -8,9 +8,11 @@
 //! - データ鍵の平文は、生成時とエージェントへの配送時（mTLS 越し）にしか
 //!   現れない。ログにも台帳にも出さない。
 //!
-//! 鍵ストアの複製（スレーブへの配送）は未実装。現状は CA の鍵束だけが
-//! レプリケーションで届くため、昇格したスレーブでは既存ボリュームの
-//! 鍵を開けない。残件として PHASE3.md に記録する。
+//! 鍵ストアは台帳レプリケーションと同じ mTLS 経路でスレーブへ配送される
+//! （フェーズ3後半で実装。[`crate::replication`] の配送ループが内容の
+//! ハッシュ変化を見て送る）。そのため昇格したスレーブでも、既存ボリュームの
+//! 鍵をそのまま開ける。配送の形は [`KeyStoreBundle`]（マスター鍵と
+//! ラップ済み鍵ストアの写し）で、平文のデータ鍵は含まれない。
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
@@ -22,6 +24,7 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use liru_cluster_common::config::ControllerConfig;
+use liru_cluster_common::types::KeyStoreBundle;
 
 use crate::ca::write_secret;
 
@@ -207,6 +210,62 @@ impl KeyStore {
     pub fn key_ids(&self) -> Vec<String> {
         self.entries.keys().cloned().collect()
     }
+
+    /// スレーブ配送用の鍵束を組み立てる。
+    ///
+    /// 中身はマスター鍵そのものと、鍵ストアファイルの現在の写し。
+    /// データ鍵はラップ済みの形のまま入るため、平文は現れない。
+    /// 鍵ストアファイルがまだ無い（ボリューム未作成）場合は `None`。
+    pub fn export_bundle(&self) -> Result<KeyStoreBundle> {
+        let key_store_text = if self.path.exists() {
+            Some(std::fs::read_to_string(&self.path).context("鍵ストアを読めません")?)
+        } else {
+            None
+        };
+        Ok(KeyStoreBundle {
+            master_key_b64: base64::engine::general_purpose::STANDARD.encode(&self.master_key),
+            key_store_text,
+        })
+    }
+}
+
+/// 鍵束を検証する（マスター鍵の長さと、鍵ストアの JSON 形式）。
+fn validate_bundle(bundle: &KeyStoreBundle) -> Result<()> {
+    let master = base64::engine::general_purpose::STANDARD
+        .decode(bundle.master_key_b64.trim())
+        .context("配送されたマスター鍵の形式が不正です")?;
+    if master.len() != MASTER_KEY_BYTES {
+        anyhow::bail!(
+            "配送されたマスター鍵の長さが不正です: {} バイト",
+            master.len()
+        );
+    }
+    if let Some(text) = &bundle.key_store_text {
+        let _: KeyStoreFile =
+            serde_json::from_str(text).context("配送された鍵ストアの形式が不正です")?;
+    }
+    Ok(())
+}
+
+/// 配送された鍵束を、スレーブ側の状態ディレクトリへ書き出す（0600）。
+///
+/// 検証を通ったものだけを書く。鍵ストアが無い鍵束が届いた場合は、
+/// 既存の鍵ストアファイルも消してマスター側の状態に揃える。
+/// 昇格したスレーブは、この状態のまま [`KeyStore::open`] で開ける。
+pub fn write_keystore_bundle(config: &ControllerConfig, bundle: &KeyStoreBundle) -> Result<()> {
+    validate_bundle(bundle)?;
+    std::fs::create_dir_all(&config.state_dir).context("状態ディレクトリを作れません")?;
+    write_secret(&master_key_path(config), bundle.master_key_b64.trim())?;
+    match &bundle.key_store_text {
+        Some(text) => write_secret(&key_store_path(config), text)?,
+        None => {
+            let path = key_store_path(config);
+            if path.exists() {
+                std::fs::remove_file(&path).context("旧い鍵ストアを消せません")?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -271,6 +330,42 @@ mod tests {
         store.remove_volume_key(&id1)?;
         assert_eq!(store.volume_key(&id1)?, None);
         assert_eq!(store.key_ids(), vec![id2]);
+        Ok(())
+    }
+
+    /// 鍵束の輸出→別ディレクトリへの書き出し→開封が往復すること
+    /// （スレーブ複製と昇格の前提）を確かめる。
+    #[test]
+    fn keystore_bundle_roundtrip() -> Result<()> {
+        let (_dir, config) = temp_config_for_keys();
+        let mut store = KeyStore::open(&config)?;
+        let (id, key) = store.create_volume_key("vol-a")?;
+        let bundle = store.export_bundle()?;
+        // 鍵束に平文のデータ鍵は現れない。
+        let plain_b64 = base64::engine::general_purpose::STANDARD.encode(&key);
+        assert!(!bundle.master_key_b64.contains(&plain_b64));
+        assert!(!bundle
+            .key_store_text
+            .as_deref()
+            .unwrap_or("")
+            .contains(&plain_b64));
+
+        // 別の状態ディレクトリへ書き出して開くと、同じ鍵が取り出せる。
+        let dir2 = crate::ca::tempfile_dir::TempDir::new();
+        let config2 = ControllerConfig {
+            state_dir: dir2.path().to_path_buf(),
+            ..temp_config_for_keys().1
+        };
+        write_keystore_bundle(&config2, &bundle)?;
+        let reopened = KeyStore::open(&config2)?;
+        assert_eq!(reopened.volume_key(&id)?.as_deref(), Some(key.as_slice()));
+
+        // 壊れた鍵束は書き出し前に弾かれる。
+        let bad = KeyStoreBundle {
+            master_key_b64: "aGk=".to_string(),
+            key_store_text: None,
+        };
+        assert!(write_keystore_bundle(&config2, &bad).is_err());
         Ok(())
     }
 

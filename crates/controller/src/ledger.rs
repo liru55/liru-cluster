@@ -12,12 +12,12 @@ use anyhow::{Context, Result};
 use liru_cluster_common::timeutil::now_rfc3339;
 use liru_cluster_common::types::{
     cluster_volume_name, ContainerRecord, ContainerSpec, NodeRecord, NodeReport, PlacementRecord,
-    VolumeRecord,
+    ShardRecord, VolumeRecord,
 };
 use rusqlite::{params, Connection};
 
 /// 台帳スキーマの現行版数。
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// 台帳への接続を表す型。操作はすべてこの型のメソッド経由で行う。
 pub struct Ledger {
@@ -83,6 +83,15 @@ impl Ledger {
             self.conn
                 .execute_batch(SCHEMA_V3)
                 .context("スキーマ v3 の適用に失敗しました")?;
+            self.conn
+                .pragma_update(None, "user_version", 3)
+                .context("スキーマ版数の更新に失敗しました")?;
+        }
+        if version < 4 {
+            // v4: ボリュームの方式（kind）と、シャードの所在表（フェーズ3後半）。
+            self.conn
+                .execute_batch(SCHEMA_V4)
+                .context("スキーマ v4 の適用に失敗しました")?;
             self.conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .context("スキーマ版数の更新に失敗しました")?;
@@ -191,6 +200,45 @@ impl Ledger {
                     volume.name,
                 ],
             )?;
+        }
+
+        // シャードの所在は、主ノードの報告を正として丸ごと入れ替える
+        // （コンテナ一覧と同じ扱い。消えたシャードを残さない）。
+        // 複製ノードからの報告（role = replica）は所在を持たないため無視する。
+        for shard_volume in &report.shard_volumes {
+            if shard_volume.role != "primary" {
+                continue;
+            }
+            let volume_id: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM volumes WHERE name = ?1 AND primary_node_id = ?2",
+                    params![shard_volume.volume, node_id],
+                    |row| row.get(0),
+                )
+                .ok();
+            let Some(volume_id) = volume_id else {
+                continue;
+            };
+            tx.execute(
+                "DELETE FROM shards WHERE volume_id = ?1",
+                params![volume_id],
+            )?;
+            for entry in &shard_volume.entries {
+                tx.execute(
+                    "INSERT INTO shards
+                       (volume_id, file_id, path, idx, version, replica_state, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        volume_id,
+                        entry.file_id as i64,
+                        entry.file_path,
+                        entry.index as i64,
+                        entry.version as i64,
+                        entry.replica_state,
+                        now,
+                    ],
+                )?;
+            }
         }
 
         tx.commit()?;
@@ -377,6 +425,7 @@ impl Ledger {
     /// 状態は `creating` で作り、エージェントでの実体化が済んだら
     /// [`Ledger::set_volume_state`] で `active` へ進める。
     /// 鍵は識別子のみを持ち、実体はコントローラの鍵ストア側にある。
+    #[allow(clippy::too_many_arguments)]
     pub fn create_volume_record(
         &mut self,
         name: &str,
@@ -384,6 +433,8 @@ impl Ledger {
         node_name: &str,
         encryption_key_id: Option<&str>,
         path: Option<&str>,
+        kind: &str,
+        replica_node_name: Option<&str>,
     ) -> Result<VolumeRecord> {
         let node_id: i64 = self
             .conn
@@ -393,13 +444,36 @@ impl Ledger {
                 |row| row.get(0),
             )
             .with_context(|| format!("ノードが台帳にありません: {}", node_name))?;
+        let replica_node_id: Option<i64> = match replica_node_name {
+            Some(replica_name) => Some(
+                self.conn
+                    .query_row(
+                        "SELECT id FROM nodes WHERE name = ?1",
+                        params![replica_name],
+                        |row| row.get(0),
+                    )
+                    .with_context(|| {
+                        format!("複製先ノードが台帳にありません: {}", replica_name)
+                    })?,
+            ),
+            None => None,
+        };
         let now = now_rfc3339();
         self.conn.execute(
             "INSERT INTO volumes
-               (name, size_bytes, primary_node_id, encryption_key_id, state, path,
-                created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'creating', ?5, ?6, ?6)",
-            params![name, size_bytes as i64, node_id, encryption_key_id, path, now],
+               (name, size_bytes, primary_node_id, replica_node_id, encryption_key_id,
+                state, path, kind, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'creating', ?6, ?7, ?8, ?8)",
+            params![
+                name,
+                size_bytes as i64,
+                node_id,
+                replica_node_id,
+                encryption_key_id,
+                path,
+                kind,
+                now
+            ],
         )?;
         let id = self.conn.last_insert_rowid();
         match self.get_volume(id)? {
@@ -420,7 +494,7 @@ impl Ledger {
             let mut stmt = self.conn.prepare(
                 "SELECT v.id, v.name, v.size_bytes, pn.name, rn.name,
                         v.encryption_key_id, v.state, v.entity_state, v.usage_bytes,
-                        v.path, v.created_at, v.updated_at
+                        v.path, v.created_at, v.updated_at, v.kind
                  FROM volumes v
                  LEFT JOIN nodes pn ON pn.id = v.primary_node_id
                  LEFT JOIN nodes rn ON rn.id = v.replica_node_id
@@ -450,7 +524,7 @@ impl Ledger {
     fn query_volumes(&self, only_id: Option<i64>) -> Result<Vec<VolumeRecord>> {
         let sql = "SELECT v.id, v.name, v.size_bytes, pn.name, rn.name,
                     v.encryption_key_id, v.state, v.entity_state, v.usage_bytes,
-                    v.path, v.created_at, v.updated_at
+                    v.path, v.created_at, v.updated_at, v.kind
              FROM volumes v
              LEFT JOIN nodes pn ON pn.id = v.primary_node_id
              LEFT JOIN nodes rn ON rn.id = v.replica_node_id";
@@ -521,19 +595,58 @@ impl Ledger {
     }
 
     /// ボリュームの定義を消す（実体の削除が済んだあとに呼ぶ）。
+    ///
+    /// シャードの所在行も一緒に消す（外部キー制約に頼らず明示的に消す）。
     pub fn delete_volume(&mut self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM shards WHERE volume_id = ?1", params![id])?;
         self.conn
             .execute("DELETE FROM volumes WHERE id = ?1", params![id])?;
         Ok(())
     }
 
+    /// ボリュームのシャード所在一覧を返す（一覧表示用）。
+    pub fn list_shards(&self, volume_id: i64) -> Result<Vec<ShardRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.volume_id, v.name, s.path, s.file_id, s.idx, s.version,
+                    pn.name, rn.name, s.replica_state, s.updated_at
+             FROM shards s
+             JOIN volumes v ON v.id = s.volume_id
+             LEFT JOIN nodes pn ON pn.id = v.primary_node_id
+             LEFT JOIN nodes rn ON rn.id = v.replica_node_id
+             WHERE s.volume_id = ?1
+             ORDER BY s.path, s.idx",
+        )?;
+        let rows = stmt.query_map(params![volume_id], |row| {
+            Ok(ShardRecord {
+                volume_id: row.get(0)?,
+                volume_name: row.get(1)?,
+                file_path: row.get(2)?,
+                file_id: row.get(3)?,
+                index: row.get(4)?,
+                version: row.get(5)?,
+                primary_node_name: row.get(6)?,
+                replica_node_name: row.get(7)?,
+                replica_state: row.get(8)?,
+                updated_at: row.get(9)?,
+            })
+        })?;
+        let mut shards = Vec::new();
+        for row in rows {
+            shards.push(row?);
+        }
+        Ok(shards)
+    }
+
     /// そのノードに既に割り当てられたボリューム容量の合計（バイト）。
     ///
     /// 配置決定の材料にする（ノードの空き容量から、この予約分を引いて考える）。
+    /// シャードボリュームの複製も実体を置くため、複製先としての予約も数える。
     pub fn reserved_bytes_on_node(&self, node_name: &str) -> Result<u64> {
         let total: Option<i64> = self.conn.query_row(
             "SELECT COALESCE(SUM(v.size_bytes), 0) FROM volumes v
-             JOIN nodes n ON n.id = v.primary_node_id WHERE n.name = ?1",
+             JOIN nodes n ON n.id = v.primary_node_id OR n.id = v.replica_node_id
+             WHERE n.name = ?1",
             params![node_name],
             |row| row.get(0),
         )?;
@@ -607,6 +720,7 @@ fn volume_from_row(row: &rusqlite::Row) -> rusqlite::Result<VolumeRecord> {
         used_by: Vec::new(),
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
+        kind: row.get(12)?,
     })
 }
 
@@ -722,6 +836,31 @@ ALTER TABLE volumes ADD COLUMN usage_bytes INTEGER;
 ALTER TABLE volumes ADD COLUMN entity_state TEXT NOT NULL DEFAULT 'unknown';
 ";
 
+/// スキーマ v4 の差分（フェーズ3後半：シャード層）。
+///
+/// - volumes.kind：実体の方式（`local` = LUKS 単純配置 / `shard` = シャード層）。
+///   既存行は `local` になる。
+/// - shards：シャードの所在表。主ノードの報告の写しであり、定義の正は
+///   主ノード側のマニフェストにある。台帳は（ボリューム、ファイル、番号）で
+///   一意に持ち、状態（synced / pending / none）で縮退と修復の進み具合を見る。
+const SCHEMA_V4: &str = "
+ALTER TABLE volumes ADD COLUMN kind TEXT NOT NULL DEFAULT 'local';
+
+CREATE TABLE shards (
+  id            INTEGER PRIMARY KEY,
+  volume_id     INTEGER NOT NULL REFERENCES volumes(id),
+  file_id       INTEGER NOT NULL,
+  path          TEXT NOT NULL,
+  idx           INTEGER NOT NULL,
+  version       INTEGER NOT NULL,
+  replica_state TEXT NOT NULL DEFAULT 'pending',
+  updated_at    TEXT NOT NULL,
+  UNIQUE (volume_id, file_id, idx)
+);
+
+CREATE INDEX idx_shards_volume ON shards (volume_id);
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,6 +884,7 @@ mod tests {
             }],
             agent_port: 47610,
             volumes: vec![],
+            shard_volumes: vec![],
         }
     }
 
@@ -889,6 +1029,8 @@ mod tests {
             "node-a",
             Some("volkey-001"),
             Some("/var/lib/volumes/vol-a"),
+            "local",
+            None,
         )?;
         assert_eq!(created.name, "vol-a");
         assert_eq!(created.size_bytes, Some(64 * 1024 * 1024));
@@ -919,7 +1061,7 @@ mod tests {
     fn volume_requires_known_node() -> Result<()> {
         let mut ledger = Ledger::open_in_memory()?;
         assert!(ledger
-            .create_volume_record("vol-a", 1024, "no-such-node", None, None)
+            .create_volume_record("vol-a", 1024, "no-such-node", None, None, "local", None)
             .is_err());
         Ok(())
     }
@@ -934,6 +1076,8 @@ mod tests {
             64 * 1024 * 1024,
             "node-a",
             None,
+            None,
+            "local",
             None,
         )?;
         let mut report = sample_report();
@@ -958,7 +1102,7 @@ mod tests {
     fn volume_used_by_from_placements() -> Result<()> {
         let mut ledger = Ledger::open_in_memory()?;
         ledger.upsert_node_report(&sample_report())?;
-        ledger.create_volume_record("vol-a", 1024, "node-a", None, None)?;
+        ledger.create_volume_record("vol-a", 1024, "node-a", None, None, "local", None)?;
         let spec = ContainerSpec {
             name: "app".to_string(),
             image: "busybox:latest".to_string(),
@@ -977,6 +1121,108 @@ mod tests {
         ledger.create_placement("node-a", &spec)?;
         let volume = ledger.get_volume_by_name("vol-a")?.unwrap();
         assert_eq!(volume.used_by, vec!["node-a/app".to_string()]);
+        Ok(())
+    }
+
+    /// シャードボリュームの作成（方式と複製先）と、主ノード報告による
+    /// シャード所在の反映・入れ替え・削除を確かめる。
+    #[test]
+    fn shard_volume_and_shard_reports() -> Result<()> {
+        use liru_cluster_common::types::{ShardReportEntry, ShardVolumeReport};
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        let mut report_b = sample_report();
+        report_b.name = "node-b".to_string();
+        ledger.upsert_node_report(&report_b)?;
+
+        let created = ledger.create_volume_record(
+            "shard-a",
+            256 * 1024 * 1024,
+            "node-a",
+            Some("volkey-002"),
+            None,
+            "shard",
+            Some("node-b"),
+        )?;
+        assert_eq!(created.kind, "shard");
+        assert_eq!(created.replica_node_name.as_deref(), Some("node-b"));
+        // 複製先にも同じ容量が予約として数えられる。
+        assert_eq!(ledger.reserved_bytes_on_node("node-b")?, 256 * 1024 * 1024);
+
+        // 主ノードからのシャード報告が所在表へ写る。
+        let mut report = sample_report();
+        report.shard_volumes = vec![ShardVolumeReport {
+            volume: "shard-a".to_string(),
+            role: "primary".to_string(),
+            entries: vec![
+                ShardReportEntry {
+                    file_path: "/data.bin".to_string(),
+                    file_id: 1,
+                    index: 0,
+                    version: 1,
+                    replica_state: "synced".to_string(),
+                },
+                ShardReportEntry {
+                    file_path: "/data.bin".to_string(),
+                    file_id: 1,
+                    index: 1,
+                    version: 1,
+                    replica_state: "pending".to_string(),
+                },
+            ],
+        }];
+        ledger.upsert_node_report(&report)?;
+        let shards = ledger.list_shards(created.id)?;
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0].primary_node_name.as_deref(), Some("node-a"));
+        assert_eq!(shards[0].replica_node_name.as_deref(), Some("node-b"));
+        assert_eq!(shards[1].replica_state, "pending");
+
+        // 次の報告で消えたシャードは残らない（丸ごと入れ替え）。
+        report.shard_volumes[0].entries.truncate(1);
+        ledger.upsert_node_report(&report)?;
+        assert_eq!(ledger.list_shards(created.id)?.len(), 1);
+
+        // ボリュームを消すと所在行も消える。
+        ledger.delete_volume(created.id)?;
+        assert!(ledger.list_shards(created.id)?.is_empty());
+        Ok(())
+    }
+
+    /// ミラーなしシャードボリュームでは、複製状態が `none` で記録され、
+    /// 修復対象が無いことが台帳から分かることを確かめる。
+    #[test]
+    fn shard_volume_without_mirror() -> Result<()> {
+        use liru_cluster_common::types::{ShardReportEntry, ShardVolumeReport};
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        let created = ledger.create_volume_record(
+            "scratch",
+            128 * 1024 * 1024,
+            "node-a",
+            Some("volkey-003"),
+            None,
+            "shard",
+            None,
+        )?;
+        assert_eq!(created.replica_node_name, None);
+        let mut report = sample_report();
+        report.shard_volumes = vec![ShardVolumeReport {
+            volume: "scratch".to_string(),
+            role: "primary".to_string(),
+            entries: vec![ShardReportEntry {
+                file_path: "/tmp.bin".to_string(),
+                file_id: 1,
+                index: 0,
+                version: 3,
+                replica_state: "none".to_string(),
+            }],
+        }];
+        ledger.upsert_node_report(&report)?;
+        let shards = ledger.list_shards(created.id)?;
+        assert_eq!(shards.len(), 1);
+        assert_eq!(shards[0].replica_state, "none");
+        assert_eq!(shards[0].replica_node_name, None);
         Ok(())
     }
 }

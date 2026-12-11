@@ -34,9 +34,10 @@ use liru_cluster_common::http::{self, Request, Response};
 use liru_cluster_common::identity::{identity_matches, CONTROLLER_NAME, VIEW_NAME};
 use liru_cluster_common::types::{
     cluster_volume_name, valid_container_name, valid_volume_name, ContainerSpec,
-    CreatePlacementRequest, CreateVolumeRequest, KeyBundle, NodeRecord, NodeReport,
-    PlacementRecord, SnapshotData, VolumeCreateOp, VolumeInfo, VolumeMountRequest, VolumeOpenOp,
-    VolumeRecord, WalChunk,
+    CreatePlacementRequest, CreateVolumeRequest, KeyBundle, KeyStoreBundle, NodeRecord,
+    NodeReport, PlacementRecord, ShardCreateOp, ShardPeer, ShardReplicaCreateOp, SnapshotData,
+    VolumeCreateOp, VolumeInfo, VolumeMountRequest, VolumeOpenOp, VolumeRecord, WalChunk,
+    VOLUME_KIND_LOCAL, VOLUME_KIND_SHARD,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -83,12 +84,13 @@ async fn main() -> Result<()> {
         "promote" => promote(&args[1..]),
         "volume-create" => volume_create(&args[1..]).await,
         "volumes" => volumes_list(&args[1..]).await,
+        "volume-shards" => volume_shards(&args[1..]).await,
         "volume-open" | "volume-close" | "volume-remove" | "volume-unmount" => {
             volume_action(command, &args[1..]).await
         }
         "volume-mount" => volume_mount(&args[1..]).await,
         _ => {
-            eprintln!("使い方: liru-cluster-controller <serve|issue|nodes|deploy|placements|start|stop|remove|logs|promote|volume-create|volumes|volume-open|volume-close|volume-remove|volume-mount|volume-unmount> --config <path> [引数]");
+            eprintln!("使い方: liru-cluster-controller <serve|issue|nodes|deploy|placements|start|stop|remove|logs|promote|volume-create|volumes|volume-shards|volume-open|volume-close|volume-remove|volume-mount|volume-unmount> --config <path> [引数]");
             std::process::exit(2);
         }
     }
@@ -159,10 +161,12 @@ async fn serve_master(config: ControllerConfig) -> Result<()> {
     // （スレーブ停止中でも報告や操作は受け続けるため）。
     if config.slave_ip.is_some() {
         let shipper_ledger = state.ledger.clone();
+        let shipper_keys = state.keys.clone();
         let shipper_tls = state.client_tls.clone();
         let shipper_config = config.clone();
         tokio::spawn(async move {
-            replication::run_shipper(shipper_ledger, shipper_tls, shipper_config).await;
+            replication::run_shipper(shipper_ledger, shipper_keys, shipper_tls, shipper_config)
+                .await;
         });
     }
 
@@ -250,7 +254,8 @@ fn handle_slave_request(store: &Arc<replication::ReplicaStore>, request: Request
         }
         ("POST", "/api/replication/snapshot")
         | ("POST", "/api/replication/wal")
-        | ("POST", "/api/replication/keys") => handle_replication(store, &request),
+        | ("POST", "/api/replication/keys")
+        | ("POST", "/api/replication/keystore") => handle_replication(store, &request),
         ("POST", "/api/nodes/report") => {
             error_response(403, "スレーブはノード報告を受け付けません")
         }
@@ -309,6 +314,16 @@ fn handle_replication(store: &Arc<replication::ReplicaStore>, request: &Request)
                 Err(err) => return error_response(400, &err.to_string()),
             };
             match store.apply_keys(&keys) {
+                Ok(()) => Response::json(200, &serde_json::json!({"ok": true})),
+                Err(err) => error_response(500, &err.to_string()),
+            }
+        }
+        "/api/replication/keystore" => {
+            let bundle: KeyStoreBundle = match serde_json::from_slice(&request.body) {
+                Ok(bundle) => bundle,
+                Err(err) => return error_response(400, &err.to_string()),
+            };
+            match store.apply_keystore(&bundle) {
                 Ok(()) => Response::json(200, &serde_json::json!({"ok": true})),
                 Err(err) => error_response(500, &err.to_string()),
             }
@@ -762,6 +777,16 @@ async fn handle_volumes(state: &ControllerState, request: Request) -> Response {
             }
         }
         ("POST", ["api", "volumes"]) => create_volume_handler(state, &request).await,
+        ("GET", ["api", "volumes", id, "shards"]) => {
+            let Ok(id) = id.parse::<i64>() else {
+                return error_response(400, "ボリューム ID の形式が不正です");
+            };
+            let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+            match ledger.list_shards(id) {
+                Ok(shards) => Response::json(200, &shards),
+                Err(err) => error_response(500, &err.to_string()),
+            }
+        }
         ("POST", ["api", "volumes", id, action]) => {
             let Ok(id) = id.parse::<i64>() else {
                 return error_response(400, "ボリューム ID の形式が不正です");
@@ -820,7 +845,12 @@ async fn ensure_volume_open(
     volume: &VolumeRecord,
 ) -> Result<VolumeInfo, Response> {
     let key_b64 = volume_data_key_b64(state, volume)?;
-    let path = format!("/volumes/{}/open", volume.name);
+    // 方式でエージェント側の経路が違う（LUKS は /volumes、シャードは /shard-volumes）。
+    let path = if volume.kind == VOLUME_KIND_SHARD {
+        format!("/shard-volumes/{}/open", volume.name)
+    } else {
+        format!("/volumes/{}/open", volume.name)
+    };
     let (status, body) = agent_post(state, node, &path, &VolumeOpenOp { key_b64 }).await?;
     let value = agent_json(status, &body)?;
     serde_json::from_value(value)
@@ -839,12 +869,17 @@ async fn create_volume_handler(state: &ControllerState, request: &Request) -> Re
     if !valid_volume_name(&req.name) {
         return error_response(400, "ボリューム名が規則に合いません");
     }
+    if req.kind != VOLUME_KIND_LOCAL && req.kind != VOLUME_KIND_SHARD {
+        return error_response(400, "ボリュームの方式が不正です（local / shard）");
+    }
     if let Err(err) = volumes::validate_volume_size(req.size_bytes) {
         return error_response(400, &err.to_string());
     }
 
     // 配置決定：ノード一覧と、各ノードの予約済み容量から決める。
-    let (node_name, nodes) = {
+    // シャード方式でミラーありの場合は、複製先も同時に決める
+    // （決まらなければ、ミラーなしへ勝手に落とさずエラーにする）。
+    let (node_name, nodes, replica_name) = {
         let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
         if ledger
             .get_volume_by_name(&req.name)
@@ -864,14 +899,46 @@ async fn create_volume_handler(state: &ControllerState, request: &Request) -> Re
                 Err(err) => return error_response(500, &err.to_string()),
             }
         }
-        match volumes::choose_volume_node(&nodes, &reserved, req.size_bytes, req.node.as_deref()) {
-            Some(name) => (name, nodes),
+        let node_name = match volumes::choose_volume_node(
+            &nodes,
+            &reserved,
+            req.size_bytes,
+            req.node.as_deref(),
+        ) {
+            Some(name) => name,
             None => return error_response(400, "収まるノードがありません（空き容量不足）"),
-        }
+        };
+        let replica_name = if req.kind == VOLUME_KIND_SHARD && req.mirror {
+            match volumes::choose_replica_node(
+                &nodes,
+                &reserved,
+                req.size_bytes,
+                &node_name,
+                req.replica_node.as_deref(),
+            ) {
+                Some(name) => Some(name),
+                None => {
+                    return error_response(
+                        400,
+                        "複製先にできるノードがありません（主と別の online ノードに空きが必要です）",
+                    )
+                }
+            }
+        } else {
+            None
+        };
+        (node_name, nodes, replica_name)
     };
     let node = match nodes.iter().find(|n| n.name == node_name) {
         Some(node) => node.clone(),
         None => return error_response(500, "配置先ノードが引けません"),
+    };
+    let replica_node = match &replica_name {
+        Some(name) => match nodes.iter().find(|n| &n.name == name) {
+            Some(node) => Some(node.clone()),
+            None => return error_response(500, "複製先ノードが引けません"),
+        },
+        None => None,
     };
 
     // 鍵生成→台帳登録→エージェント実体化の順。失敗したら巻き戻す。
@@ -890,6 +957,8 @@ async fn create_volume_handler(state: &ControllerState, request: &Request) -> Re
             &node_name,
             Some(&key_id),
             None,
+            &req.kind,
+            replica_name.as_deref(),
         ) {
             Ok(volume) => volume,
             Err(err) => {
@@ -899,19 +968,31 @@ async fn create_volume_handler(state: &ControllerState, request: &Request) -> Re
             }
         }
     };
-    let op = VolumeCreateOp {
-        name: req.name.clone(),
-        size_bytes: req.size_bytes,
-        key_b64: Some(base64::engine::general_purpose::STANDARD.encode(&data_key)),
-    };
-    let created = match agent_post(state, &node, "/volumes/create", &op).await {
-        Ok((status, body)) => match agent_json(status, &body) {
-            Ok(value) => serde_json::from_value::<VolumeInfo>(value).map_err(|err| {
-                error_response(502, &format!("エージェント応答の解析に失敗しました: {}", err))
-            }),
+    let key_b64 = base64::engine::general_purpose::STANDARD.encode(&data_key);
+    let created = if req.kind == VOLUME_KIND_SHARD {
+        create_shard_on_agents(
+            state,
+            &node,
+            replica_node.as_ref(),
+            &req,
+            &key_b64,
+        )
+        .await
+    } else {
+        let op = VolumeCreateOp {
+            name: req.name.clone(),
+            size_bytes: req.size_bytes,
+            key_b64: Some(key_b64),
+        };
+        match agent_post(state, &node, "/volumes/create", &op).await {
+            Ok((status, body)) => match agent_json(status, &body) {
+                Ok(value) => serde_json::from_value::<VolumeInfo>(value).map_err(|err| {
+                    error_response(502, &format!("エージェント応答の解析に失敗しました: {}", err))
+                }),
+                Err(response) => Err(response),
+            },
             Err(response) => Err(response),
-        },
-        Err(response) => Err(response),
+        }
     };
     match created {
         Ok(info) => {
@@ -937,6 +1018,61 @@ async fn create_volume_handler(state: &ControllerState, request: &Request) -> Re
     }
 }
 
+/// シャードボリュームをエージェント側で実体化する。
+///
+/// 順序は「複製の受け入れ先を先に用意→主を作成」。
+/// 主の作成に失敗したら、複製側の登録もベストエフォートで巻き戻す
+/// （台帳と鍵ストアの巻き戻しは呼び出し側が行う）。
+async fn create_shard_on_agents(
+    state: &ControllerState,
+    node: &NodeRecord,
+    replica_node: Option<&NodeRecord>,
+    req: &CreateVolumeRequest,
+    key_b64: &str,
+) -> Result<VolumeInfo, Response> {
+    let primary_peer = ShardPeer {
+        name: node.name.clone(),
+        tailscale_ip: node.tailscale_ip.clone(),
+        agent_port: node.agent_port,
+    };
+    if let Some(replica) = replica_node {
+        let replica_op = ShardReplicaCreateOp {
+            name: req.name.clone(),
+            size_bytes: req.size_bytes,
+            primary: primary_peer.clone(),
+        };
+        let (status, body) =
+            agent_post(state, replica, "/shard-volumes/create-replica", &replica_op).await?;
+        agent_json(status, &body)?;
+    }
+    let op = ShardCreateOp {
+        name: req.name.clone(),
+        size_bytes: req.size_bytes,
+        key_b64: Some(key_b64.to_string()),
+        replica: replica_node.map(|replica| ShardPeer {
+            name: replica.name.clone(),
+            tailscale_ip: replica.tailscale_ip.clone(),
+            agent_port: replica.agent_port,
+        }),
+    };
+    let created = match agent_post(state, node, "/shard-volumes/create", &op).await {
+        Ok((status, body)) => match agent_json(status, &body) {
+            Ok(value) => serde_json::from_value::<VolumeInfo>(value).map_err(|err| {
+                error_response(502, &format!("エージェント応答の解析に失敗しました: {}", err))
+            }),
+            Err(response) => Err(response),
+        },
+        Err(response) => Err(response),
+    };
+    if created.is_err() {
+        if let Some(replica) = replica_node {
+            let path = format!("/shard-volumes/{}/remove", req.name);
+            let _ = agent_post(state, replica, &path, &serde_json::json!({})).await;
+        }
+    }
+    created
+}
+
 /// ボリュームへの操作（open / close / remove / mount / unmount）。
 async fn volume_op(
     state: &ControllerState,
@@ -958,7 +1094,11 @@ async fn volume_op(
             Err(response) => response,
         },
         "close" => {
-            let path = format!("/volumes/{}/close", volume.name);
+            let path = if volume.kind == VOLUME_KIND_SHARD {
+                format!("/shard-volumes/{}/close", volume.name)
+            } else {
+                format!("/volumes/{}/close", volume.name)
+            };
             match agent_post(state, &node, &path, &serde_json::json!({})).await {
                 Ok((status, body)) => match agent_json(status, &body) {
                     Ok(info) => Response::json(
@@ -980,7 +1120,30 @@ async fn volume_op(
                     ),
                 );
             }
-            let path = format!("/volumes/{}/remove", volume.name);
+            // シャード方式は、複製側の実体から先に消す（主の削除が失敗しても
+            // 再試行で揃え直せるよう、冪等な順序にする）。
+            if volume.kind == VOLUME_KIND_SHARD {
+                if let Some(replica_name) = &volume.replica_node_name {
+                    let replica = match resolve_node(state, replica_name) {
+                        Ok(node) => node,
+                        Err(response) => return response,
+                    };
+                    let path = format!("/shard-volumes/{}/remove", volume.name);
+                    match agent_post(state, &replica, &path, &serde_json::json!({})).await {
+                        Ok((status, body)) => {
+                            if let Err(response) = agent_json(status, &body) {
+                                return response;
+                            }
+                        }
+                        Err(response) => return response,
+                    }
+                }
+            }
+            let path = if volume.kind == VOLUME_KIND_SHARD {
+                format!("/shard-volumes/{}/remove", volume.name)
+            } else {
+                format!("/volumes/{}/remove", volume.name)
+            };
             match agent_post(state, &node, &path, &serde_json::json!({})).await {
                 Ok((status, body)) => match agent_json(status, &body) {
                     Ok(_) => {
@@ -1259,21 +1422,62 @@ fn parse_size(text: &str) -> Result<u64> {
 
 /// `volume-create`: ボリュームの作成をコントローラへ依頼する。
 ///
-/// 使い方: `volume-create --config <path> --name <名前> --size <容量> [--node <ノード名>]`
+/// 使い方: `volume-create --config <path> --name <名前> --size <容量>
+///            [--node <ノード名>] [--kind local|shard]
+///            [--replica <ノード名>] [--no-mirror]`
 /// 容量はバイト数、または `512M` / `2G`（MiB / GiB）の表記。
+/// `--kind shard` の冗長度はボリュームごとに選べる（DESIGN.md 第5.2節）：
+/// 既定はミラーあり（正本2つ）、`--no-mirror` で正本1つになる。
 async fn volume_create(args: &[String]) -> Result<()> {
     let config = ControllerConfig::load(&config_path(args)?)?;
     let name = flag_value(args, "--name")?;
     let size_bytes = parse_size(&flag_value(args, "--size")?)?;
     let node = flag_value(args, "--node").ok();
+    let kind = flag_value(args, "--kind").unwrap_or_else(|_| VOLUME_KIND_LOCAL.to_string());
+    let mirror = !args.iter().any(|a| a == "--no-mirror");
+    let replica_node = flag_value(args, "--replica").ok();
     let request = CreateVolumeRequest {
         name,
         size_bytes,
         node,
+        kind,
+        mirror,
+        replica_node,
     };
     let (status, value) = cli_post(&config, "/api/volumes", &request).await?;
     cli_check(status, &value)?;
     println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+/// `volume-shards`: シャードボリュームのシャード所在を表示する。
+///
+/// 使い方: `volume-shards --config <path> --id <ボリュームID>`
+/// 複製状態（synced / pending / none）で、縮退と修復の進み具合が分かる。
+/// `none` はミラーなしボリューム（修復対象が無い）を示す。
+async fn volume_shards(args: &[String]) -> Result<()> {
+    let config = ControllerConfig::load(&config_path(args)?)?;
+    let id = flag_value(args, "--id")?;
+    let path = format!("/api/volumes/{}/shards", id);
+    let (status, value) = cli_get(&config, &path).await?;
+    cli_check(status, &value)?;
+    let list: Vec<liru_cluster_common::types::ShardRecord> =
+        serde_json::from_value(value).context("シャード一覧の形式が不正です")?;
+    if list.is_empty() {
+        println!("シャードはありません");
+        return Ok(());
+    }
+    for shard in list {
+        println!(
+            "path={} idx={} ver={} primary={} replica={} state={}",
+            shard.file_path,
+            shard.index,
+            shard.version,
+            shard.primary_node_name.as_deref().unwrap_or("-"),
+            shard.replica_node_name.as_deref().unwrap_or("-"),
+            shard.replica_state,
+        );
+    }
     Ok(())
 }
 
@@ -1290,10 +1494,12 @@ async fn volumes_list(args: &[String]) -> Result<()> {
     }
     for volume in list {
         println!(
-            "id={} name={} node={} size={} usage={} state={} entity={} used_by={}",
+            "id={} name={} kind={} node={} replica={} size={} usage={} state={} entity={} used_by={}",
             volume.id,
             volume.name,
+            volume.kind,
             volume.node_name.as_deref().unwrap_or("-"),
+            volume.replica_node_name.as_deref().unwrap_or("-"),
             volume
                 .size_bytes
                 .map(|v| v.to_string())

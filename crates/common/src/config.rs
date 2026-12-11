@@ -221,4 +221,34 @@ impl AgentConfig {
     pub fn volume_temp_mount_path(&self, name: &str) -> PathBuf {
         self.volumes_dir().join(".tmp").join(name)
     }
+
+    /// シャードボリュームの登録簿ファイル（状態ディレクトリ内）。
+    ///
+    /// どのシャードボリュームがこのノードにあり、自分が主／複製のどちらで、
+    /// 相手ノードが誰かを記録する。データ鍵はここには書かない
+    /// （鍵は open のたびにコントローラから受け取る）。
+    pub fn shard_registry_path(&self) -> PathBuf {
+        self.state_dir.join("shard-volumes.json")
+    }
+
+    /// シャード実体の置き場（`<volumes_dir>/.shards/<名前>/`）。
+    ///
+    /// 中は `<ファイルID>/<番号>.shard` の形で、暗号化済みシャードを置く。
+    pub fn shard_store_dir(&self, name: &str) -> PathBuf {
+        self.volumes_dir().join(".shards").join(name)
+    }
+
+    /// シャード実体 1 個のパス（`<volumes_dir>/.shards/<名前>/<ファイルID>/<番号>.shard`）。
+    pub fn shard_chunk_path(&self, name: &str, file_id: u64, index: u64) -> PathBuf {
+        self.shard_store_dir(name)
+            .join(file_id.to_string())
+            .join(format!("{}.shard", index))
+    }
+
+    /// 暗号化マニフェストの置き場（`<volumes_dir>/.shardmeta/<名前>.enc`）。
+    ///
+    /// 主ノードが書き、複製ノードは同じ暗号文をそのまま保持する。
+    pub fn shard_manifest_path(&self, name: &str) -> PathBuf {
+        self.volumes_dir().join(".shardmeta").join(format!("{}.enc", name))
+    }
 }

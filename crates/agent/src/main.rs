@@ -14,6 +14,9 @@
 
 mod collect;
 mod docker;
+mod shard;
+mod shardfs;
+mod shardstore;
 mod volume;
 
 use anyhow::{Context, Result};
@@ -145,18 +148,25 @@ async fn run(args: &[String]) -> Result<()> {
         .controller_ip
         .parse()
         .context("controller_ip の形式が不正です")?;
+    // シャードボリュームの管理者（登録簿の読込。鍵は保持しない）。
+    let shard_manager = shard::ShardManager::new(config.clone(), client_tls.clone())?;
+    // 修復同期タスク（ミラーありボリュームの差分を複製へ流し続ける）。
+    tokio::spawn(shard_manager.clone().sync_loop());
+
     let serve_config = Arc::new(config.clone());
     let serve_tls = client_tls.clone();
+    let serve_shards = shard_manager.clone();
     let mut serve_task = tokio::spawn(http::serve(listener, server_tls, move |request: Request| {
         let config = serve_config.clone();
         let client_tls = serve_tls.clone();
-        async move { handle_request(&config, client_tls, controller_ip, request).await }
+        let shards = serve_shards.clone();
+        async move { handle_request(&config, client_tls, controller_ip, shards, request).await }
     }));
 
     // 定期報告ループ。失敗しても落ちず、次の周期で再試行する。
     let interval = Duration::from_secs(config.report_interval_secs.max(5));
     loop {
-        match report_once(&config, client_tls.clone(), controller_ip).await {
+        match report_once(&config, client_tls.clone(), controller_ip, &shard_manager).await {
             Ok(()) => eprintln!("報告しました: {}", config.name),
             Err(err) => eprintln!("報告に失敗しました（再試行します）: {:#}", err),
         }
@@ -177,8 +187,9 @@ async fn report_once(
     config: &AgentConfig,
     tls: std::sync::Arc<rustls::ClientConfig>,
     controller_ip: IpAddr,
+    shards: &shard::ShardManager,
 ) -> Result<()> {
-    let report = collect::collect_report(config, &config.bind_ip).await?;
+    let report = collect::collect_report(config, &config.bind_ip, shards).await?;
     let (status, body) = http::post_json(
         tls,
         controller_ip,
@@ -208,10 +219,17 @@ async fn handle_request(
     config: &AgentConfig,
     client_tls: Arc<rustls::ClientConfig>,
     controller_ip: IpAddr,
+    shards: Arc<shard::ShardManager>,
     request: Request,
 ) -> Response {
     if request.method == "GET" && request.path == "/healthz" {
         return Response::json(200, &serde_json::json!({"status": "ok"}));
+    }
+
+    // シャードのピア間経路はコントローラとは別系統の認証（登録簿の相手名と
+    // 証明書 CN の突合）なので、コントローラ確認より先に振り分ける。
+    if request.path.starts_with("/shards/") {
+        return shards.route_peer(&request).await;
     }
 
     // ここから先はコンテナ／ボリューム操作。コントローラ以外は拒否する。
@@ -222,7 +240,9 @@ async fn handle_request(
         );
     }
 
-    let response = if request.path.starts_with("/volumes") {
+    let response = if request.path.starts_with("/shard-volumes") {
+        shards.route_controller(&request).await
+    } else if request.path.starts_with("/volumes") {
         route_volume_op(config, &request).await
     } else {
         route_container_op(&request).await
@@ -230,7 +250,7 @@ async fn handle_request(
     // 状態を変える操作が成功したら、台帳同期のために即時報告する
     // （失敗しても定期報告が追いつくため、ここでの失敗は無視する）。
     if request.method == "POST" && (200..300).contains(&response.status) {
-        if let Err(err) = report_once(config, client_tls, controller_ip).await {
+        if let Err(err) = report_once(config, client_tls, controller_ip, &shards).await {
             eprintln!("操作後の即時報告に失敗しました（定期報告で追いつきます）: {:#}", err);
         }
     }

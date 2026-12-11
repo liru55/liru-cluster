@@ -46,13 +46,13 @@ fn is_open(name: &str) -> bool {
 }
 
 /// 指定パスがマウント中かを `/proc/mounts` で確認する。
-fn is_mounted(path: &Path) -> bool {
+pub(crate) fn is_mounted(path: &Path) -> bool {
     mount_options(path).is_some()
 }
 
 /// 指定パスのマウントオプション文字列を `/proc/mounts` から取る。
 /// マウントされていなければ `None`。
-fn mount_options(path: &Path) -> Option<String> {
+pub(crate) fn mount_options(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string("/proc/mounts").ok()?;
     let target = path.to_string_lossy();
     for line in text.lines() {

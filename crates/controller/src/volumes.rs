@@ -75,6 +75,27 @@ pub fn choose_volume_node(
         .map(|(_, name)| name)
 }
 
+/// シャードボリュームの複製先ノードを決める（フェーズ3後半）。
+///
+/// 主ノード自身は候補から外し、それ以外は配置決定と同じ規則
+/// （希望があれば優先、無ければ実効空き最大）で決める。
+/// 希望が主ノード自身だった場合も候補にはならない。
+pub fn choose_replica_node(
+    nodes: &[NodeRecord],
+    reserved: &[(String, u64)],
+    size_bytes: u64,
+    primary_name: &str,
+    preferred: Option<&str>,
+) -> Option<String> {
+    let candidates: Vec<NodeRecord> = nodes
+        .iter()
+        .filter(|node| node.name != primary_name)
+        .cloned()
+        .collect();
+    let preferred = preferred.filter(|name| *name != primary_name);
+    choose_volume_node(&candidates, reserved, size_bytes, preferred)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +166,27 @@ mod tests {
         ];
         let chosen = choose_volume_node(&nodes, &[], 5_000, None);
         assert_eq!(chosen.as_deref(), Some("ok"));
+    }
+
+    /// 複製先は主ノードを避け、希望と空きの規則は配置決定と同じになる。
+    #[test]
+    fn replica_choice_excludes_primary() {
+        let nodes = vec![
+            node("main", "online", Some(90_000)),
+            node("sub", "online", Some(10_000)),
+            node("third", "online", Some(50_000)),
+        ];
+        // 空き最大でも主ノード自身は選ばれない。
+        let chosen = choose_replica_node(&nodes, &[], 5_000, "main", None);
+        assert_eq!(chosen.as_deref(), Some("third"));
+        // 希望があれば優先される。希望が主ノードなら無視される。
+        let chosen = choose_replica_node(&nodes, &[], 5_000, "main", Some("sub"));
+        assert_eq!(chosen.as_deref(), Some("sub"));
+        let chosen = choose_replica_node(&nodes, &[], 5_000, "main", Some("main"));
+        assert_eq!(chosen.as_deref(), Some("third"));
+        // 候補が主ノードだけなら決まらない。
+        let only = vec![node("main", "online", Some(90_000))];
+        assert_eq!(choose_replica_node(&only, &[], 5_000, "main", None), None);
     }
 
     /// 容量の下限チェック。
