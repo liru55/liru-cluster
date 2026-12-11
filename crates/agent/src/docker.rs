@@ -454,6 +454,7 @@ mod tests {
             restart_policy: Some("unless-stopped".to_string()),
             memory_bytes: Some(64 * 1024 * 1024),
             nano_cpus: Some(500_000_000),
+            publish: None,
         }
     }
 
@@ -491,6 +492,7 @@ mod tests {
             restart_policy: None,
             memory_bytes: None,
             nano_cpus: None,
+            publish: None,
         };
         let body = create_body(&spec);
         assert_eq!(body["Image"], "busybox:latest");

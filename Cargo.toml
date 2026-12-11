@@ -17,6 +17,8 @@ license = "AGPL-3.0-only"
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# コントローラの Cloudflare API 連携用（公開 API のルート証明書）。
+webpki-roots = "0.26"
 tokio-rustls = "0.26"
 rustls-pki-types = "1"
 rcgen = "0.14"

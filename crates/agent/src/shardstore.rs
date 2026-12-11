@@ -537,6 +537,7 @@ mod tests {
             controller_port: 47620,
             report_interval_secs: 60,
             volumes_dir: None,
+            cloudflared_path: None,
         };
         (dir, config)
     }

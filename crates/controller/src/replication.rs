@@ -574,6 +574,7 @@ mod tests {
             slave_port: None,
             replication_interval_secs: 30,
             wal_threshold_bytes: 4 * 1024 * 1024,
+            cloudflare: None,
         }
     }
 

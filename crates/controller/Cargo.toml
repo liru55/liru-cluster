@@ -11,6 +11,9 @@ liru-cluster-common = { path = "../common" }
 tokio.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
+# Cloudflare API への HTTPS クライアント（cloudflare.rs）で使う。
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
 # CSR の解析（from_pem）に x509-parser 機能が要る。
 rcgen = { workspace = true, features = ["x509-parser"] }
 serde.workspace = true

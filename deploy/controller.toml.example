@@ -21,3 +21,12 @@ port = 47620
 # replication_interval_secs = 30
 # WAL がこのバイト数を超えたらスナップショットで再同期する。省略時は 4MiB。
 # wal_threshold_bytes = 4194304
+
+# Cloudflare Tunnel 内部連携（フェーズ3後半）。節が無ければ無効。
+# API トークンはこのファイルに書かず、0600 の別ファイルに 1 行で置き、
+# そのパスだけをここに書く。account_id / zone_id は Cloudflare の管理画面で確認する。
+# [cloudflare]
+# api_token_file = "/etc/liru-cluster/cloudflare-token"
+# account_id = "00000000000000000000000000000000"
+# zone_id = "00000000000000000000000000000000"
+# zone_name = "example.com"

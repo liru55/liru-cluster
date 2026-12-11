@@ -17,3 +17,5 @@ report_interval_secs = 60
 # ボリューム実体を置くディレクトリ（フェーズ3）。省略時は状態ディレクトリ配下の volumes。
 # 中は <名前> がマウントポイント、.backing/<名前>.luks が実体ファイル、.tmp/<名前> が一時マウント先。
 # volumes_dir = "/var/lib/liru-cluster-agent/volumes"
+# cloudflared バイナリのパス（フェーズ3後半、ノードトンネルの常駐用）。省略時は /usr/local/bin/cloudflared。
+# cloudflared_path = "/usr/local/bin/cloudflared"

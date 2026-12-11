@@ -17,6 +17,7 @@ mod docker;
 mod shard;
 mod shardfs;
 mod shardstore;
+mod tunnel;
 mod volume;
 
 use anyhow::{Context, Result};
@@ -24,8 +25,8 @@ use liru_cluster_common::config::AgentConfig;
 use liru_cluster_common::http::{self, Request, Response};
 use liru_cluster_common::identity::{identity_matches, CONTROLLER_NAME};
 use liru_cluster_common::types::{
-    valid_container_name, valid_volume_name, ContainerSpec, VolumeCreateOp, VolumeMountRequest,
-    VolumeOpenOp,
+    valid_container_name, valid_volume_name, ContainerSpec, TunnelConfigOp, VolumeCreateOp,
+    VolumeMountRequest, VolumeOpenOp,
 };
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use std::net::IpAddr;
@@ -242,6 +243,8 @@ async fn handle_request(
 
     let response = if request.path.starts_with("/shard-volumes") {
         shards.route_controller(&request).await
+    } else if request.path.starts_with("/tunnel") {
+        route_tunnel_op(config, &request).await
     } else if request.path.starts_with("/volumes") {
         route_volume_op(config, &request).await
     } else {
@@ -255,6 +258,47 @@ async fn handle_request(
         }
     }
     response
+}
+
+/// トンネル操作の振り分け。本体は `tunnel` モジュール。
+///
+/// 経路は `POST /tunnel/config`（トークンを受けて cloudflared を常駐）と
+/// `GET /tunnel/status` の2つ。トークンの値は応答にもログにも出さない。
+async fn route_tunnel_op(config: &AgentConfig, request: &Request) -> Response {
+    match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/tunnel/config") => {
+            let op: TunnelConfigOp = match serde_json::from_slice(&request.body) {
+                Ok(op) => op,
+                Err(err) => {
+                    return Response::json(
+                        400,
+                        &serde_json::json!({"error": err.to_string()}),
+                    );
+                }
+            };
+            if op.token.trim().is_empty() {
+                return Response::json(
+                    400,
+                    &serde_json::json!({"error": "トークンが空です"}),
+                );
+            }
+            match tunnel::configure_tunnel(config, &op.token).await {
+                Ok(status) => Response::json(200, &status),
+                Err(err) => Response::json(
+                    500,
+                    &serde_json::json!({"error": format!("{:#}", err)}),
+                ),
+            }
+        }
+        ("GET", "/tunnel/status") => match tunnel::tunnel_status(config).await {
+            Ok(status) => Response::json(200, &status),
+            Err(err) => Response::json(
+                500,
+                &serde_json::json!({"error": format!("{:#}", err)}),
+            ),
+        },
+        _ => Response::json(404, &serde_json::json!({"error": "not found"})),
+    }
 }
 
 /// コンテナ操作の振り分け。本体は `docker` モジュール。

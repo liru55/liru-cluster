@@ -22,6 +22,7 @@
 //!   を持つ接続からだけ受け付ける。CLI はこの証明書で稼働中コントローラへ接続する。
 
 mod ca;
+mod cloudflare;
 mod keys;
 mod ledger;
 mod replication;
@@ -33,11 +34,12 @@ use liru_cluster_common::config::ControllerConfig;
 use liru_cluster_common::http::{self, Request, Response};
 use liru_cluster_common::identity::{identity_matches, CONTROLLER_NAME, VIEW_NAME};
 use liru_cluster_common::types::{
-    cluster_volume_name, valid_container_name, valid_volume_name, ContainerSpec,
-    CreatePlacementRequest, CreateVolumeRequest, KeyBundle, KeyStoreBundle, NodeRecord,
-    NodeReport, PlacementRecord, ShardCreateOp, ShardPeer, ShardReplicaCreateOp, SnapshotData,
-    VolumeCreateOp, VolumeInfo, VolumeMountRequest, VolumeOpenOp, VolumeRecord, WalChunk,
-    VOLUME_KIND_LOCAL, VOLUME_KIND_SHARD,
+    cluster_volume_name, publish_service_url, valid_container_name, valid_publish_hostname,
+    valid_volume_name, ContainerSpec, CreatePlacementRequest, CreateVolumeRequest, KeyBundle,
+    KeyStoreBundle, NodeRecord, NodeReport, PlacementRecord, PublishSpec, ShardCreateOp,
+    ShardPeer, ShardReplicaCreateOp, SnapshotData, TunnelConfigOp, VolumeCreateOp, VolumeInfo,
+    VolumeMountRequest, VolumeOpenOp, VolumeRecord, WalChunk, VOLUME_KIND_LOCAL,
+    VOLUME_KIND_SHARD,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -104,6 +106,8 @@ struct ControllerState {
     keys: Arc<Mutex<keys::KeyStore>>,
     /// エージェントへ接続するときのクライアント TLS 設定。
     client_tls: Arc<rustls::ClientConfig>,
+    /// Cloudflare 連携の設定（未設定なら公開同期は警告のみで素通りする）。
+    cloudflare: Option<liru_cluster_common::config::CloudflareConfig>,
 }
 
 /// `serve`: 設定のモードに応じて、マスターまたはスレーブとして起動する。
@@ -138,6 +142,7 @@ async fn serve_master(config: ControllerConfig) -> Result<()> {
     let state = Arc::new(ControllerState {
         ledger: Arc::new(Mutex::new(ledger)),
         keys: Arc::new(Mutex::new(key_store)),
+        cloudflare: config.cloudflare.clone(),
         client_tls: http::client_config(
             &config.ca_cert_path(),
             &config.client_cert_path(),
@@ -607,10 +612,20 @@ async fn deploy_placement(state: &ControllerState, request: &Request) -> Respons
     let start_path = format!("/containers/{}/start", req.spec.name);
     match agent_post(state, &node, &start_path, &serde_json::json!({})).await {
         Ok((status, body)) => match agent_json(status, &body) {
-            Ok(started) => Response::json(
-                201,
-                &serde_json::json!({"placement": placement, "container": started}),
-            ),
+            Ok(started) => {
+                // 起動できたら、公開指定があればトンネル・ingress・DNS を同期する。
+                // 公開同期の失敗は配置自体の失敗にしない（警告として返す）。
+                let publish_warning = if req.spec.publish.is_some() {
+                    sync_node_publications(state, &node, None).await
+                } else {
+                    None
+                };
+                let mut result = serde_json::json!({"placement": placement, "container": started});
+                if let Some(warning) = publish_warning {
+                    result["publish_warning"] = serde_json::json!(warning);
+                }
+                Response::json(201, &result)
+            }
             Err(response) => response,
         },
         Err(response) => response,
@@ -632,37 +647,68 @@ async fn resolve_volume_mounts(
         let Some(volume_name) = cluster_volume_name(&mount.source).map(|s| s.to_string()) else {
             continue;
         };
-        let volume = {
-            let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
-            match ledger.get_volume_by_name(&volume_name) {
-                Ok(Some(volume)) => volume,
-                Ok(None) => {
-                    return Err(error_response(
-                        400,
-                        &format!("ボリュームが台帳にありません: {}", volume_name),
-                    ))
-                }
-                Err(err) => return Err(error_response(500, &err.to_string())),
-            }
-        };
-        if volume.node_name.as_deref() != Some(req.node.as_str()) {
-            return Err(error_response(
-                400,
-                &format!(
-                    "ボリューム {} は別ノード（{}）にあります",
-                    volume_name,
-                    volume.node_name.as_deref().unwrap_or("-")
-                ),
-            ));
-        }
-        let info = ensure_volume_open(state, node, &volume).await?;
-        {
-            let mut ledger = state.ledger.lock().expect("台帳ロックが壊れています");
-            let _ = ledger.set_volume_path(volume.id, &info.path);
-        }
+        let info = ensure_cluster_volume_open(state, node, &volume_name).await?;
         mount.source = info.path;
     }
     Ok(spec)
+}
+
+/// 名前で指定されたクラスタボリュームを、そのノードで開いた状態にする。
+///
+/// 台帳に無い・別ノードのボリュームはエラー。開いた実パスを台帳にも反映する。
+async fn ensure_cluster_volume_open(
+    state: &ControllerState,
+    node: &NodeRecord,
+    volume_name: &str,
+) -> Result<VolumeInfo, Response> {
+    let volume = {
+        let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+        match ledger.get_volume_by_name(volume_name) {
+            Ok(Some(volume)) => volume,
+            Ok(None) => {
+                return Err(error_response(
+                    400,
+                    &format!("ボリュームが台帳にありません: {}", volume_name),
+                ))
+            }
+            Err(err) => return Err(error_response(500, &err.to_string())),
+        }
+    };
+    if volume.node_name.as_deref() != Some(node.name.as_str()) {
+        return Err(error_response(
+            400,
+            &format!(
+                "ボリューム {} は別ノード（{}）にあります",
+                volume_name,
+                volume.node_name.as_deref().unwrap_or("-")
+            ),
+        ));
+    }
+    let info = ensure_volume_open(state, node, &volume).await?;
+    {
+        let mut ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+        let _ = ledger.set_volume_path(volume.id, &info.path);
+    }
+    Ok(info)
+}
+
+/// 配置定義が参照するクラスタボリュームを、すべて開いた状態にする。
+///
+/// ノード再起動後はボリュームが閉じたままになるため、配置の start の前に
+/// これを通す（フェーズ3後半の残件対応）。deploy 時は
+/// [`resolve_volume_mounts`] が同じ役目を果たす。
+async fn ensure_placement_volumes_open(
+    state: &ControllerState,
+    node: &NodeRecord,
+    spec: &ContainerSpec,
+) -> Result<(), Response> {
+    for mount in &spec.volumes {
+        let Some(volume_name) = cluster_volume_name(&mount.source) else {
+            continue;
+        };
+        ensure_cluster_volume_open(state, node, volume_name).await?;
+    }
+    Ok(())
 }
 
 /// 配置済みコンテナへの操作（start / stop / remove）。
@@ -672,6 +718,15 @@ async fn placement_op(state: &ControllerState, id: i64, action: &str) -> Respons
         Err(response) => return response,
     };
     let name = placement.spec.name.clone();
+    // start の前に、参照ボリュームを開き直す（ノード再起動後は閉じたままの
+    // ため、そのまま起動すると空のマウントで立ち上がってしまう）。
+    if action == "start" {
+        if let Err(response) =
+            ensure_placement_volumes_open(state, &node, &placement.spec).await
+        {
+            return response;
+        }
+    }
     match action {
         "start" | "stop" => {
             let path = format!("/containers/{}/{}", name, action);
@@ -710,13 +765,29 @@ async fn placement_op(state: &ControllerState, id: i64, action: &str) -> Respons
             {
                 Ok((status, body)) => match agent_json(status, &body) {
                     Ok(_) => {
-                        let mut ledger =
-                            state.ledger.lock().expect("台帳ロックが壊れています");
-                        match ledger.delete_placement(id) {
-                            Ok(()) => Response::json(
-                                200,
-                                &serde_json::json!({"ok": true, "removed": name}),
-                            ),
+                        // 公開していた配置なら、台帳から消す前にホスト名を控える
+                        // （消したあとは ingress の組み直しと DNS の後片付けに使う）。
+                        let removed_publish = placement.spec.publish.clone();
+                        // 台帳ロックは await を跨がないよう、この中で手放す。
+                        let deleted = {
+                            let mut ledger =
+                                state.ledger.lock().expect("台帳ロックが壊れています");
+                            ledger.delete_placement(id)
+                        };
+                        match deleted {
+                            Ok(()) => {
+                                let publish_warning = if removed_publish.is_some() {
+                                    sync_node_publications(state, &node, removed_publish.as_ref()).await
+                                } else {
+                                    None
+                                };
+                                let mut result =
+                                    serde_json::json!({"ok": true, "removed": name});
+                                if let Some(warning) = publish_warning {
+                                    result["publish_warning"] = serde_json::json!(warning);
+                                }
+                                Response::json(200, &result)
+                            }
                             Err(err) => error_response(500, &err.to_string()),
                         }
                     }
@@ -751,6 +822,114 @@ async fn placement_logs(state: &ControllerState, id: i64, tail: u32) -> Response
             }
         }
         Err(response) => response,
+    }
+}
+
+/// ノードの公開状態を Cloudflare 側へ同期する（DESIGN.md 第7節）。
+///
+/// そのノードの公開指定つき配置を台帳から集め、トンネルの取得（無ければ
+/// 作成）→トークンのエージェント配送→ingress の組み直し→DNS の付け外しを
+/// 行う。`removed` には、直前に削除された配置の公開指定を渡す
+/// （同じホスト名を使う配置が残っていなければ DNS レコードも消す）。
+///
+/// 戻り値は警告文（あれば）。公開同期の失敗は配置操作自体の失敗に
+/// しないため、呼び出し側は警告として応答へ載せる。
+async fn sync_node_publications(
+    state: &ControllerState,
+    node: &NodeRecord,
+    removed: Option<&PublishSpec>,
+) -> Option<String> {
+    let Some(config) = &state.cloudflare else {
+        return Some(
+            "Cloudflare 連携が未設定のため、公開同期（トンネル・ingress・DNS）を省略しました"
+                .to_string(),
+        );
+    };
+    let client = match cloudflare::CloudflareClient::from_config(config) {
+        Ok(client) => client,
+        Err(err) => return Some(format!("Cloudflare 連携を使えません: {:#}", err)),
+    };
+
+    // そのノードの公開指定つき配置を（ホスト名, 向き先）へ変換する。
+    // 形が不正なものは警告に積んで除く。
+    let mut warnings: Vec<String> = Vec::new();
+    let placements = {
+        let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+        match ledger.list_placements() {
+            Ok(placements) => placements,
+            Err(err) => return Some(format!("台帳の配置一覧が読めません: {}", err)),
+        }
+    };
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for placement in placements.iter().filter(|p| p.node_name == node.name) {
+        let Some(publish) = &placement.spec.publish else {
+            continue;
+        };
+        if !valid_publish_hostname(&publish.hostname, &client.zone_name) {
+            warnings.push(format!(
+                "公開ホスト名がゾーン外か形式不正のため除外しました: {}",
+                publish.hostname
+            ));
+            continue;
+        }
+        match publish_service_url(&placement.spec) {
+            Some(service) => entries.push((publish.hostname.clone(), service)),
+            None => warnings.push(format!(
+                "公開指定に host_port つきのポート公開が無いため除外しました: {}",
+                publish.hostname
+            )),
+        }
+    }
+
+    // トンネルを用意し、トークンをエージェントへ渡して cloudflared を常駐させる。
+    let (tunnel_id, token) = match client.get_or_create_tunnel(&node.name).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            warnings.push(format!("トンネルを用意できませんでした: {:#}", err));
+            return Some(warnings.join(" / "));
+        }
+    };
+    let tunnel_op = TunnelConfigOp { token };
+    match agent_post(state, node, "/tunnel/config", &tunnel_op).await {
+        Ok((status, body)) => {
+            if let Err(response) = agent_json(status, &body) {
+                let _ = response;
+                warnings.push("エージェントへトンネルトークンを渡せませんでした".to_string());
+            }
+        }
+        Err(_) => {
+            warnings.push("エージェントへトンネルトークンを渡せませんでした".to_string());
+        }
+    }
+
+    if let Err(err) = client.sync_ingress(&tunnel_id, &entries).await {
+        warnings.push(format!("ingress の同期に失敗しました: {:#}", err));
+    }
+    for (hostname, _) in &entries {
+        if let Err(err) = client.ensure_cname(hostname, &tunnel_id).await {
+            warnings.push(format!(
+                "DNS レコードの同期に失敗しました（{}）: {:#}",
+                hostname, err
+            ));
+        }
+    }
+    // 削除された配置のホスト名は、使う配置が残っていなければ DNS も消す。
+    if let Some(removed) = removed {
+        let still_used = entries.iter().any(|(h, _)| h == &removed.hostname);
+        if !still_used {
+            if let Err(err) = client.delete_cname(&removed.hostname).await {
+                warnings.push(format!(
+                    "DNS レコードの削除に失敗しました（{}）: {:#}",
+                    removed.hostname, err
+                ));
+            }
+        }
+    }
+
+    if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join(" / "))
     }
 }
 

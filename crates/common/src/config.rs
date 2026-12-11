@@ -42,6 +42,28 @@ pub struct ControllerConfig {
     /// WAL がこのバイト数を超えたら、スナップショットで再同期する。省略時は 4MiB。
     #[serde(default = "default_wal_threshold_bytes")]
     pub wal_threshold_bytes: u64,
+    /// Cloudflare Tunnel 内部連携の設定（フェーズ3後半、DESIGN.md 第7節）。
+    ///
+    /// 節自体が無ければ連携は無効で、公開指定のある配置は警告付きで
+    /// 通常どおり配置される（トンネル・DNS は触らない）。
+    #[serde(default)]
+    pub cloudflare: Option<CloudflareConfig>,
+}
+
+/// Cloudflare API 連携の設定。
+///
+/// API トークンそのものは設定ファイルに書かず、ファイルパスだけを持ち、
+/// 実行時に読む（トークンは 0600 の別ファイルに置く前提。台帳にも書かない）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct CloudflareConfig {
+    /// API トークンを置いたファイルのパス（中身はトークン 1 行）。
+    pub api_token_file: PathBuf,
+    /// Cloudflare のアカウント ID。
+    pub account_id: String,
+    /// 管理対象ゾーンの ID。
+    pub zone_id: String,
+    /// 管理対象ゾーン名（例: `example.com`）。公開ホスト名の検証に使う。
+    pub zone_name: String,
 }
 
 /// コントローラの既定ポート。
@@ -92,6 +114,10 @@ pub struct AgentConfig {
     /// `<dir>/.tmp/<名前>` が一時マウント先。
     #[serde(default)]
     pub volumes_dir: Option<PathBuf>,
+    /// cloudflared バイナリのパス（フェーズ3後半、トンネル常駐用）。
+    /// 省略時は `/usr/local/bin/cloudflared`。
+    #[serde(default)]
+    pub cloudflared_path: Option<PathBuf>,
 }
 
 /// エージェントの既定ポート。
@@ -243,6 +269,21 @@ impl AgentConfig {
         self.shard_store_dir(name)
             .join(file_id.to_string())
             .join(format!("{}.shard", index))
+    }
+
+    /// cloudflared バイナリのパス（設定が無ければ既定の置き場）。
+    pub fn cloudflared_path(&self) -> PathBuf {
+        self.cloudflared_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/usr/local/bin/cloudflared"))
+    }
+
+    /// ノードトンネルのトークンファイルのパス（状態ディレクトリ配下、0600）。
+    ///
+    /// トークンそのものはコントローラから受け取るたびに書き直し、
+    /// 台帳にも設定ファイルにも残さない（DESIGN.md 第7節）。
+    pub fn tunnel_token_path(&self) -> PathBuf {
+        self.state_dir.join("cloudflared").join("token")
     }
 
     /// 暗号化マニフェストの置き場（`<volumes_dir>/.shardmeta/<名前>.enc`）。

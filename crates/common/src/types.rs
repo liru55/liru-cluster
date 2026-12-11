@@ -131,6 +131,78 @@ pub struct ContainerSpec {
     /// CPU 上限（NanoCpus。1_000_000_000 = 1 CPU）。`None` なら制限なし。
     #[serde(default)]
     pub nano_cpus: Option<u64>,
+    /// 外部公開の指定（フェーズ3後半、DESIGN.md 第7節）。
+    ///
+    /// `None` なら公開しない。指定がある場合、コントローラが
+    /// Cloudflare Tunnel の ingress と DNS を API で管理する。
+    #[serde(default)]
+    pub publish: Option<PublishSpec>,
+}
+
+/// 外部公開の指定（Cloudflare Tunnel 経由）。
+///
+/// 公開先のサービスは、この配置のポート公開のうち `host_port` を持つ
+/// 最初の 1 件とし、cloudflared から `http://127.0.0.1:<host_port>` として
+/// 届ける（トンネルはノード側で常駐するため、同一ノード内ループバック）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PublishSpec {
+    /// 公開するホスト名（例: `app.example.com`）。
+    /// 管理対象ゾーン配下であることをコントローラが検証する。
+    pub hostname: String,
+}
+
+/// 公開ホスト名として妥当か（DNS 名の形＋ゾーン配下）。
+///
+/// `zone` は管理対象ゾーン名（例: `example.com`）。ホスト名がゾーン自体
+/// （apex）と一致する場合は公開先として扱わない（サブドメインのみ）。
+pub fn valid_publish_hostname(hostname: &str, zone: &str) -> bool {
+    let host = hostname.to_ascii_lowercase();
+    let zone = zone.to_ascii_lowercase();
+    let suffix = format!(".{}", zone);
+    if !host.ends_with(&suffix) || host.len() <= suffix.len() {
+        return false;
+    }
+    // ラベル規則: 英数字とハイフン、ラベルはハイフンで開始・終了しない。
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
+}
+
+/// ノードトンネルの設定指示（コントローラ→エージェント）。
+///
+/// トンネルのトークンはコントローラが Cloudflare API から取得し、
+/// この形でエージェントへ渡す。エージェントはトークンを 0600 の
+/// ファイルへ書いて cloudflared を常駐させる。値は台帳に残らない。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TunnelConfigOp {
+    /// cloudflared のトンネルトークン。
+    pub token: String,
+}
+
+/// ノードトンネルの状態（エージェントが返す）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TunnelStatus {
+    /// トークンが配置済みか。
+    pub configured: bool,
+    /// cloudflared のユニットが active か。
+    pub active: bool,
+}
+
+/// トンネルの向き先サービスの URL を配置定義から決める。
+///
+/// ポート公開のうち `host_port` を持つ最初の 1 件を
+/// `http://127.0.0.1:<host_port>` とする。無ければ `None`。
+pub fn publish_service_url(spec: &ContainerSpec) -> Option<String> {
+    spec.ports
+        .iter()
+        .find_map(|port| port.host_port)
+        .map(|host_port| format!("http://127.0.0.1:{}", host_port))
 }
 
 /// ポート公開 1 件分。
@@ -617,4 +689,62 @@ pub fn volume_key_passphrase(data_key: &[u8]) -> String {
         out.push_str(&format!("{:02x}", byte));
     }
     out
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+
+    /// 公開ホスト名の検証：ゾーン配下のサブドメインだけを通す。
+    #[test]
+    fn publish_hostname_validation() {
+        assert!(valid_publish_hostname("app.a0.lc", "a0.lc"));
+        assert!(valid_publish_hostname("deep.sub.a0.lc", "a0.lc"));
+        // apex 自体は対象外。
+        assert!(!valid_publish_hostname("a0.lc", "a0.lc"));
+        // ゾーン外は不可。
+        assert!(!valid_publish_hostname("app.example.com", "a0.lc"));
+        assert!(!valid_publish_hostname("appa0.lc", "a0.lc"));
+        // ラベル規則違反は不可。
+        assert!(!valid_publish_hostname("-bad.a0.lc", "a0.lc"));
+        assert!(!valid_publish_hostname("bad-.a0.lc", "a0.lc"));
+        assert!(!valid_publish_hostname("bad_name.a0.lc", "a0.lc"));
+        assert!(!valid_publish_hostname("a..a0.lc", "a0.lc"));
+    }
+
+    /// 向き先サービスは host_port を持つ最初のポート公開から決まる。
+    #[test]
+    fn publish_service_url_picks_first_host_port() {
+        let mut spec = ContainerSpec {
+            name: "x".to_string(),
+            image: "img:1".to_string(),
+            command: None,
+            env: vec![],
+            ports: vec![
+                PortBinding {
+                    host_ip: None,
+                    host_port: None,
+                    container_port: 80,
+                    protocol: "tcp".to_string(),
+                },
+                PortBinding {
+                    host_ip: Some("127.0.0.1".to_string()),
+                    host_port: Some(48080),
+                    container_port: 8080,
+                    protocol: "tcp".to_string(),
+                },
+            ],
+            volumes: vec![],
+            restart_policy: None,
+            memory_bytes: None,
+            nano_cpus: None,
+            publish: None,
+        };
+        assert_eq!(
+            publish_service_url(&spec).as_deref(),
+            Some("http://127.0.0.1:48080")
+        );
+        spec.ports.clear();
+        assert_eq!(publish_service_url(&spec), None);
+    }
 }

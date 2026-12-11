@@ -943,6 +943,7 @@ mod tests {
             restart_policy: Some("unless-stopped".to_string()),
             memory_bytes: Some(64 * 1024 * 1024),
             nano_cpus: None,
+            publish: None,
         };
         let created = ledger.create_placement("node-a", &spec)?;
         assert_eq!(created.node_name, "node-a");
@@ -983,6 +984,7 @@ mod tests {
             restart_policy: None,
             memory_bytes: None,
             nano_cpus: None,
+            publish: None,
         };
         assert!(ledger.create_placement("no-such-node", &spec).is_err());
         Ok(())
@@ -1117,6 +1119,7 @@ mod tests {
             restart_policy: None,
             memory_bytes: None,
             nano_cpus: None,
+            publish: None,
         };
         ledger.create_placement("node-a", &spec)?;
         let volume = ledger.get_volume_by_name("vol-a")?.unwrap();
