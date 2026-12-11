@@ -543,6 +543,7 @@ mod tests {
                 state: "running".to_string(),
             }],
             agent_port: 47610,
+            volumes: vec![],
         }
     }
 

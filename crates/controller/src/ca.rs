@@ -266,8 +266,9 @@ mod tests {
 }
 
 /// テスト用の一時ディレクトリ（外部クレートを増やさないための最小実装）。
+/// 他モジュールのテスト（keys.rs 等）からも使うため crate 内公開にする。
 #[cfg(test)]
-mod tempfile_dir {
+pub(crate) mod tempfile_dir {
     use std::path::PathBuf;
 
     /// 消し忘れても害のない一時ディレクトリ。Drop で削除する。

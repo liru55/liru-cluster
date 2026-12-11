@@ -1,7 +1,8 @@
 // main.ts — Liru Cluster クラスタビューのフロント。
 // 「見るだけ」の最小画面：ノード一覧（状態・CPU・メモリ・ディスク）と
-// コンテナ一覧（配置・状態）を、バックエンドの /api/nodes /
-// /api/containers から定期取得して描く。操作系は持たない。
+// コンテナ一覧（配置・状態）とボリューム一覧（配置・使用量・プール合算）を、
+// バックエンドの /api/nodes / /api/containers / /api/volumes から
+// 定期取得して描く。操作系は持たない。
 import { createWebApp, webRef, type WebComponentDefinition, type WebRef, type WebVNode } from "@liru/runtime";
 import { el, list, t, when } from "./h.js";
 
@@ -31,6 +32,20 @@ type ContainerRecord = {
   docker_id: string | null;
 };
 
+/** コントローラ台帳のボリューム 1 件（フェーズ3）。 */
+type VolumeRecord = {
+  id: number;
+  name: string;
+  size_bytes: number | null;
+  node_name: string | null;
+  encryption_key_id: string | null;
+  state: string;
+  entity_state: string;
+  usage_bytes: number | null;
+  path: string | null;
+  used_by: string[];
+};
+
 /** バックエンドの取得状態。 */
 type ViewStatus = {
   fetched_at: string | null;
@@ -39,6 +54,7 @@ type ViewStatus = {
 
 const nodes: WebRef<NodeRecord[]> = webRef<NodeRecord[]>([]);
 const containers: WebRef<ContainerRecord[]> = webRef<ContainerRecord[]>([]);
+const volumes: WebRef<VolumeRecord[]> = webRef<VolumeRecord[]>([]);
 const status: WebRef<ViewStatus> = webRef<ViewStatus>({ fetched_at: null, stale: true });
 const loadError: WebRef<string> = webRef("");
 
@@ -58,16 +74,20 @@ function fmtTime(iso: string | null): string {
 /** バックエンドから最新の一覧を取り直す。 */
 async function refresh(): Promise<void> {
   try {
-    const [nodesRes, containersRes, statusRes] = await Promise.all([
+    const [nodesRes, containersRes, volumesRes, statusRes] = await Promise.all([
       fetch("/api/nodes"),
       fetch("/api/containers"),
+      fetch("/api/volumes"),
       fetch("/api/status"),
     ]);
-    if (!nodesRes.ok || !containersRes.ok) {
-      throw new Error(`API が ${nodesRes.status} / ${containersRes.status} を返しました`);
+    if (!nodesRes.ok || !containersRes.ok || !volumesRes.ok) {
+      throw new Error(
+        `API が ${nodesRes.status} / ${containersRes.status} / ${volumesRes.status} を返しました`,
+      );
     }
     nodes.value = (await nodesRes.json()) as NodeRecord[];
     containers.value = (await containersRes.json()) as ContainerRecord[];
+    volumes.value = (await volumesRes.json()) as VolumeRecord[];
     if (statusRes.ok) status.value = (await statusRes.json()) as ViewStatus;
     loadError.value = "";
   } catch (err) {
@@ -91,6 +111,7 @@ function header(): WebVNode {
       el("span", {}, t(`ノード ${all.length}`)),
       el("span", {}, t(`プール ${fmtBytes(totalDisk || null)}（空き ${fmtBytes(freeDisk || null)}）`)),
       el("span", {}, t(`コンテナ ${containers.value.length}（稼働 ${running}）`)),
+      el("span", {}, t(`ボリューム ${volumes.value.length}`)),
       el("span", { class: "updated" }, t(`更新 ${fmtTime(status.value.fetched_at)}`)),
       when(status.value.stale, el("span", { class: "badge badge-stale" }, t("取得失敗・前回の内容"))),
     ),
@@ -221,10 +242,99 @@ function containersSection(): WebVNode {
   );
 }
 
+/** ボリューム 1 行。 */
+function volumeRow(volume: VolumeRecord): WebVNode {
+  const usagePct =
+    volume.size_bytes && volume.usage_bytes != null
+      ? Math.min(100, Math.round((volume.usage_bytes / volume.size_bytes) * 100))
+      : null;
+  return el(
+    "tr",
+    {},
+    el("td", {}, t(volume.name)),
+    el("td", {}, t(volume.node_name ?? "—")),
+    el("td", { class: "num" }, t(fmtBytes(volume.size_bytes))),
+    el(
+      "td",
+      {},
+      el(
+        "div",
+        { class: "disk" },
+        el("span", {}, t(`使用 ${fmtBytes(volume.usage_bytes)}`)),
+        when(
+          usagePct != null,
+          el("span", { class: "disk-bar" }, el("span", { class: "disk-fill", style: `width: ${usagePct}%` })),
+        ),
+      ),
+    ),
+    el(
+      "td",
+      {},
+      el(
+        "span",
+        { class: `badge ${volume.entity_state === "open" ? "badge-running" : "badge-stopped"}` },
+        t(volume.entity_state),
+      ),
+      t(` / ${volume.state}`),
+    ),
+    el("td", {}, t(volume.used_by.length > 0 ? volume.used_by.join(", ") : "—")),
+  );
+}
+
+/** ボリューム一覧の節。プール合算（全ノード合算と割当・使用の合計）もここに出す。 */
+function volumesSection(): WebVNode {
+  const allNodes = nodes.value;
+  const poolTotal = allNodes.reduce((sum, n) => sum + (n.disk_total_bytes ?? 0), 0);
+  const poolFree = allNodes.reduce((sum, n) => sum + (n.disk_free_bytes ?? 0), 0);
+  const allocTotal = volumes.value.reduce((sum, v) => sum + (v.size_bytes ?? 0), 0);
+  const usedTotal = volumes.value.reduce((sum, v) => sum + (v.usage_bytes ?? 0), 0);
+  return el(
+    "section",
+    { class: "panel" },
+    el("h2", {}, t("ボリューム（ストレージプール）")),
+    el(
+      "p",
+      { class: "summary" },
+      el("span", {}, t(`プール合算 ${fmtBytes(poolTotal || null)}（空き ${fmtBytes(poolFree || null)}）`)),
+      el("span", {}, t(`ボリューム割当 ${fmtBytes(allocTotal || null)}`)),
+      el("span", {}, t(`使用量合計 ${fmtBytes(usedTotal || null)}`)),
+    ),
+    el(
+      "div",
+      { class: "table-wrap" },
+      el(
+        "table",
+        {},
+        el(
+          "thead",
+          {},
+          el(
+            "tr",
+            {},
+            el("th", {}, t("名前")),
+            el("th", {}, t("配置ノード")),
+            el("th", { class: "num" }, t("容量")),
+            el("th", {}, t("使用量")),
+            el("th", {}, t("状態（実体 / 台帳）")),
+            el("th", {}, t("使用者")),
+          ),
+        ),
+        el("tbody", {}, list(volumes.value.map(volumeRow))),
+      ),
+    ),
+    when(volumes.value.length === 0, el("p", { class: "empty" }, t("ボリュームはまだありません"))),
+  );
+}
+
 /** 画面全体のルート部品。 */
 export const appRoot: WebComponentDefinition = {
   render(): WebVNode {
-    return el("div", { class: "app" }, header(), el("main", {}, nodesSection(), containersSection()));
+    return el(
+      "div",
+      { class: "app" },
+      header(),
+      el("main", {}, nodesSection(), containersSection(), volumesSection()),
+    );
   },
 };
 

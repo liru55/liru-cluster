@@ -5,7 +5,8 @@
 //!   生成した CSR をコントローラへ渡し、発行された証明書と CA 証明書を
 //!   状態ディレクトリへ置いてから `run` する。
 //! - `run`  : ノード情報を集めてコントローラへ定期報告し、
-//!   ヘルス確認とコンテナ操作（作成・起動・停止・削除・ログ）の
+//!   ヘルス確認とコンテナ操作（作成・起動・停止・削除・ログ）と
+//!   ボリューム操作（作成・開閉・削除・一時マウント）の
 //!   エンドポイントを mTLS で待ち受ける。操作はコントローラの
 //!   証明書を持つ接続からだけ受け付ける。
 //!
@@ -13,12 +14,16 @@
 
 mod collect;
 mod docker;
+mod volume;
 
 use anyhow::{Context, Result};
 use liru_cluster_common::config::AgentConfig;
 use liru_cluster_common::http::{self, Request, Response};
 use liru_cluster_common::identity::{identity_matches, CONTROLLER_NAME};
-use liru_cluster_common::types::{valid_container_name, ContainerSpec};
+use liru_cluster_common::types::{
+    valid_container_name, valid_volume_name, ContainerSpec, VolumeCreateOp, VolumeMountRequest,
+    VolumeOpenOp,
+};
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -173,7 +178,7 @@ async fn report_once(
     tls: std::sync::Arc<rustls::ClientConfig>,
     controller_ip: IpAddr,
 ) -> Result<()> {
-    let report = collect::collect_report(&config.name, &config.bind_ip, config.port).await?;
+    let report = collect::collect_report(config, &config.bind_ip).await?;
     let (status, body) = http::post_json(
         tls,
         controller_ip,
@@ -209,7 +214,7 @@ async fn handle_request(
         return Response::json(200, &serde_json::json!({"status": "ok"}));
     }
 
-    // ここから先はコンテナ操作。コントローラ以外は拒否する。
+    // ここから先はコンテナ／ボリューム操作。コントローラ以外は拒否する。
     if !identity_matches(request.peer_name.as_deref(), CONTROLLER_NAME) {
         return Response::json(
             403,
@@ -217,7 +222,11 @@ async fn handle_request(
         );
     }
 
-    let response = route_container_op(&request).await;
+    let response = if request.path.starts_with("/volumes") {
+        route_volume_op(config, &request).await
+    } else {
+        route_container_op(&request).await
+    };
     // 状態を変える操作が成功したら、台帳同期のために即時報告する
     // （失敗しても定期報告が追いつくため、ここでの失敗は無視する）。
     if request.method == "POST" && (200..300).contains(&response.status) {
@@ -288,6 +297,82 @@ async fn route_container_op(request: &Request) -> Response {
                 }
             }
         }
+        _ => Response::json(404, &serde_json::json!({"error": "not found"})),
+    }
+}
+
+/// ボリューム操作の振り分け。本体は `volume` モジュール。
+///
+/// 経路は `/volumes/create` と `/volumes/<名前>/<操作>` の2形。
+/// データ鍵はボディで受け取り、ディスクへは保存しない。
+async fn route_volume_op(config: &AgentConfig, request: &Request) -> Response {
+    if request.method == "POST" && request.path == "/volumes/create" {
+        let op: VolumeCreateOp = match serde_json::from_slice(&request.body) {
+            Ok(op) => op,
+            Err(err) => {
+                return Response::json(400, &serde_json::json!({"error": err.to_string()}));
+            }
+        };
+        return match volume::create_volume(config, &op).await {
+            Ok(info) => Response::json(201, &info),
+            Err(err) => Response::json(500, &serde_json::json!({"error": format!("{:#}", err)})),
+        };
+    }
+
+    let Some(rest) = request.path.strip_prefix("/volumes/") else {
+        return Response::json(404, &serde_json::json!({"error": "not found"}));
+    };
+    let Some((name, action)) = rest.split_once('/') else {
+        return Response::json(404, &serde_json::json!({"error": "not found"}));
+    };
+    if !valid_volume_name(name) {
+        return Response::json(400, &serde_json::json!({"error": "ボリューム名が規則に合いません"}));
+    }
+    if request.method != "POST" {
+        return Response::json(404, &serde_json::json!({"error": "not found"}));
+    }
+
+    match action {
+        "open" => {
+            let op: VolumeOpenOp = match serde_json::from_slice(&request.body) {
+                Ok(op) => op,
+                Err(err) => {
+                    return Response::json(400, &serde_json::json!({"error": err.to_string()}));
+                }
+            };
+            match volume::open_volume(config, name, &op.key_b64).await {
+                Ok(info) => Response::json(200, &info),
+                Err(err) => {
+                    Response::json(500, &serde_json::json!({"error": format!("{:#}", err)}))
+                }
+            }
+        }
+        "close" => match volume::close_volume(config, name).await {
+            Ok(info) => Response::json(200, &info),
+            Err(err) => Response::json(500, &serde_json::json!({"error": format!("{:#}", err)})),
+        },
+        "remove" => match volume::remove_volume(config, name).await {
+            Ok(()) => Response::json(200, &serde_json::json!({"ok": true, "removed": name})),
+            Err(err) => Response::json(500, &serde_json::json!({"error": format!("{:#}", err)})),
+        },
+        "mount" => {
+            let req: VolumeMountRequest = match serde_json::from_slice(&request.body) {
+                Ok(req) => req,
+                Err(err) => {
+                    return Response::json(400, &serde_json::json!({"error": err.to_string()}));
+                }
+            };
+            match volume::mount_temp(config, name, req.read_only).await {
+                Ok(info) => Response::json(200, &info),
+                Err(err) => {
+                    Response::json(500, &serde_json::json!({"error": format!("{:#}", err)}))
+                }
+            }
+        }
+        "unmount" => match volume::unmount_temp(config, name).await {
+            Ok(()) => Response::json(200, &serde_json::json!({"ok": true, "unmounted": name})),
+            Err(err) => Response::json(500, &serde_json::json!({"error": format!("{:#}", err)})),
+        },
         _ => Response::json(404, &serde_json::json!({"error": "not found"})),
     }
 }

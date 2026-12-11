@@ -6,6 +6,12 @@
 # （PHASE1.md「エージェントの実行ユーザー」参照）。
 # Docker ソケットへ届く必要があるので、ファイルシステムの強い分離は掛けず、
 # 待ち受けを Tailscale 面＋mTLS に限定することで守る。
+#
+# 注意（フェーズ3）: マウント名前空間を作る設定（PrivateTmp / ProtectHome /
+# ProtectSystem 等）は付けないこと。エージェントが行うボリュームの
+# マウント（LUKS＋ext4、bind マウント）は、ホスト側の名前空間で見えて
+# 初めて Docker がコンテナへ bind できる。名前空間を分けると、マウントが
+# エージェント側にだけ見え、コンテナからは空ディレクトリに見えてしまう。
 [Unit]
 Description=Liru Cluster Node Agent
 After=network-online.target tailscaled.service docker.service
@@ -16,9 +22,6 @@ Type=simple
 ExecStart=/usr/local/bin/liru-cluster-agent run --config /etc/liru-cluster/agent.toml
 Restart=on-failure
 RestartSec=5
-PrivateTmp=true
-ProtectHome=true
-ReadWritePaths=/var/lib/liru-cluster-agent
 
 [Install]
 WantedBy=multi-user.target

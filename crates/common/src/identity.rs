@@ -15,6 +15,12 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 /// エージェントへ接続するときの TLS サーバ名（SAN）でもある。
 pub const CONTROLLER_NAME: &str = "liru-controller";
 
+/// クラスタビューの識別名。ビューのクライアント証明書の CN。
+///
+/// ビューは読み取り専用の表示係であり、許可されるのは一覧取得だけ。
+/// 操作系 API はコントローラ証明書を持つ接続だけに限る。
+pub const VIEW_NAME: &str = "cluster-view";
+
 /// DER 形式の証明書から CN（Common Name）を取り出す。
 ///
 /// CN が無い、または証明書として解析できない場合は `None`。

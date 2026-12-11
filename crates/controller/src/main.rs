@@ -10,6 +10,9 @@
 //! - `start` / `stop` / `remove` : 配置済みコンテナの起動・停止・削除を指示する。
 //! - `logs`       : 配置済みコンテナのログを表示する。
 //! - `promote`    : スレーブをマスターへ昇格させる準備をする（手動切替。サービス停止中に実行）。
+//! - `volume-create` / `volumes` / `volume-open` / `volume-close` /
+//!   `volume-remove` / `volume-mount` / `volume-unmount` :
+//!   ボリュームの作成・一覧・開閉・削除と、一時マウント（フェーズ3）。
 //!
 //! 使い方: `liru-cluster-controller <コマンド> --config <path> [追加引数]`
 //!
@@ -19,16 +22,21 @@
 //!   を持つ接続からだけ受け付ける。CLI はこの証明書で稼働中コントローラへ接続する。
 
 mod ca;
+mod keys;
 mod ledger;
 mod replication;
+mod volumes;
 
 use anyhow::{Context, Result};
+use base64::Engine as _;
 use liru_cluster_common::config::ControllerConfig;
 use liru_cluster_common::http::{self, Request, Response};
-use liru_cluster_common::identity::{identity_matches, CONTROLLER_NAME};
+use liru_cluster_common::identity::{identity_matches, CONTROLLER_NAME, VIEW_NAME};
 use liru_cluster_common::types::{
-    valid_container_name, CreatePlacementRequest, KeyBundle, NodeRecord, NodeReport,
-    PlacementRecord, SnapshotData, WalChunk,
+    cluster_volume_name, valid_container_name, valid_volume_name, ContainerSpec,
+    CreatePlacementRequest, CreateVolumeRequest, KeyBundle, NodeRecord, NodeReport,
+    PlacementRecord, SnapshotData, VolumeCreateOp, VolumeInfo, VolumeMountRequest, VolumeOpenOp,
+    VolumeRecord, WalChunk,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -67,14 +75,20 @@ async fn main() -> Result<()> {
     match command {
         "serve" => serve(&args[1..]).await,
         "issue" => issue(&args[1..]),
-        "nodes" => nodes(&args[1..]),
+        "nodes" => nodes(&args[1..]).await,
         "deploy" => deploy(&args[1..]).await,
         "placements" => placements(&args[1..]).await,
         "start" | "stop" | "remove" => placement_action(command, &args[1..]).await,
         "logs" => logs(&args[1..]).await,
         "promote" => promote(&args[1..]),
+        "volume-create" => volume_create(&args[1..]).await,
+        "volumes" => volumes_list(&args[1..]).await,
+        "volume-open" | "volume-close" | "volume-remove" | "volume-unmount" => {
+            volume_action(command, &args[1..]).await
+        }
+        "volume-mount" => volume_mount(&args[1..]).await,
         _ => {
-            eprintln!("使い方: liru-cluster-controller <serve|issue|nodes|deploy|placements|start|stop|remove|logs|promote> --config <path> [引数]");
+            eprintln!("使い方: liru-cluster-controller <serve|issue|nodes|deploy|placements|start|stop|remove|logs|promote|volume-create|volumes|volume-open|volume-close|volume-remove|volume-mount|volume-unmount> --config <path> [引数]");
             std::process::exit(2);
         }
     }
@@ -84,6 +98,8 @@ async fn main() -> Result<()> {
 struct ControllerState {
     /// 台帳。SQLite は同期 API のため Mutex 越しに触る。
     ledger: Arc<Mutex<Ledger>>,
+    /// ボリューム鍵の保管庫（鍵ストア）。鍵そのものはここだけが持つ。
+    keys: Arc<Mutex<keys::KeyStore>>,
     /// エージェントへ接続するときのクライアント TLS 設定。
     client_tls: Arc<rustls::ClientConfig>,
 }
@@ -116,8 +132,10 @@ async fn serve_master(config: ControllerConfig) -> Result<()> {
         ledger.set_node_role(name, "controller-slave")?;
     }
 
+    let key_store = keys::KeyStore::open(&config)?;
     let state = Arc::new(ControllerState {
         ledger: Arc::new(Mutex::new(ledger)),
+        keys: Arc::new(Mutex::new(key_store)),
         client_tls: http::client_config(
             &config.ca_cert_path(),
             &config.client_cert_path(),
@@ -221,14 +239,25 @@ fn handle_slave_request(store: &Arc<replication::ReplicaStore>, request: Request
                 Err(err) => error_response(500, &err.to_string()),
             }
         }
+        ("GET", "/api/volumes") => {
+            if !store.has_replica() {
+                return error_response(503, "まだ複製が届いていません");
+            }
+            match store.with_read_ledger(|ledger| ledger.list_volumes()) {
+                Ok(volumes) => Response::json(200, &volumes),
+                Err(err) => error_response(500, &err.to_string()),
+            }
+        }
         ("POST", "/api/replication/snapshot")
         | ("POST", "/api/replication/wal")
         | ("POST", "/api/replication/keys") => handle_replication(store, &request),
         ("POST", "/api/nodes/report") => {
             error_response(403, "スレーブはノード報告を受け付けません")
         }
-        _ if request.path.starts_with("/api/placements") => {
-            error_response(403, "スレーブは配置操作を受け付けません")
+        _ if request.path.starts_with("/api/placements")
+            || request.path.starts_with("/api/volumes") =>
+        {
+            error_response(403, "スレーブは配置／ボリューム操作を受け付けません")
         }
         _ => error_response(404, "not found"),
     }
@@ -361,6 +390,9 @@ async fn handle_request(state: &ControllerState, request: Request) -> Response {
         ("GET", "/healthz") => Response::json(200, &serde_json::json!({"status": "ok"})),
         _ if request.path.starts_with("/api/placements") => {
             handle_placements(state, request).await
+        }
+        _ if request.path.starts_with("/api/volumes") => {
+            handle_volumes(state, request).await
         }
         _ => error_response(404, "not found"),
     }
@@ -540,8 +572,16 @@ async fn deploy_placement(state: &ControllerState, request: &Request) -> Respons
         }
     };
 
+    // クラスタボリューム参照（`cluster:<名前>`）を実マウントパスへ解決し、
+    // ボリュームが閉じていれば開いてから、実体化用の定義を作る。
+    // 台帳に残す配置定義は元の（参照の）形のままにする。
+    let effective_spec = match resolve_volume_mounts(state, &node, &req).await {
+        Ok(spec) => spec,
+        Err(response) => return response,
+    };
+
     // 作成→起動の順で指示する。エージェント側の作成は冪等（同名は既存を返す）。
-    match agent_post(state, &node, "/containers/create", &req.spec).await {
+    match agent_post(state, &node, "/containers/create", &effective_spec).await {
         Ok((status, body)) => {
             if let Err(response) = agent_json(status, &body) {
                 return response;
@@ -560,6 +600,54 @@ async fn deploy_placement(state: &ControllerState, request: &Request) -> Respons
         },
         Err(response) => response,
     }
+}
+
+/// 配置定義のクラスタボリューム参照を、実マウントパスへ解決した定義を返す。
+///
+/// 参照先ボリュームが台帳に無い、または別ノードにある場合はエラー。
+/// ボリュームが閉じていれば、鍵を渡してエージェントに開かせる
+/// （ノード再起動後や close 後でも、配置の実行で自動的に開き直る）。
+async fn resolve_volume_mounts(
+    state: &ControllerState,
+    node: &NodeRecord,
+    req: &CreatePlacementRequest,
+) -> Result<ContainerSpec, Response> {
+    let mut spec = req.spec.clone();
+    for mount in &mut spec.volumes {
+        let Some(volume_name) = cluster_volume_name(&mount.source).map(|s| s.to_string()) else {
+            continue;
+        };
+        let volume = {
+            let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+            match ledger.get_volume_by_name(&volume_name) {
+                Ok(Some(volume)) => volume,
+                Ok(None) => {
+                    return Err(error_response(
+                        400,
+                        &format!("ボリュームが台帳にありません: {}", volume_name),
+                    ))
+                }
+                Err(err) => return Err(error_response(500, &err.to_string())),
+            }
+        };
+        if volume.node_name.as_deref() != Some(req.node.as_str()) {
+            return Err(error_response(
+                400,
+                &format!(
+                    "ボリューム {} は別ノード（{}）にあります",
+                    volume_name,
+                    volume.node_name.as_deref().unwrap_or("-")
+                ),
+            ));
+        }
+        let info = ensure_volume_open(state, node, &volume).await?;
+        {
+            let mut ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+            let _ = ledger.set_volume_path(volume.id, &info.path);
+        }
+        mount.source = info.path;
+    }
+    Ok(spec)
 }
 
 /// 配置済みコンテナへの操作（start / stop / remove）。
@@ -651,6 +739,329 @@ async fn placement_logs(state: &ControllerState, id: i64, tail: u32) -> Response
     }
 }
 
+/// ボリュームまわりの API。操作系はコントローラ自身の証明書を持つ接続だけに
+/// 限る（鍵の受け渡しを含むため）。例外は一覧取得（GET）だけで、クラスタ
+/// ビューにも開く：返すのは台帳の記録（鍵識別子までで、鍵そのものは含まない）
+/// であり、ビューの表示に必要なため。
+async fn handle_volumes(state: &ControllerState, request: Request) -> Response {
+    let is_list_read = request.method == "GET"
+        && request.path.trim_end_matches('/') == "/api/volumes";
+    let allowed = identity_matches(request.peer_name.as_deref(), CONTROLLER_NAME)
+        || (is_list_read && identity_matches(request.peer_name.as_deref(), VIEW_NAME));
+    if !allowed {
+        return error_response(403, "ボリューム操作はコントローラからだけ受け付けます");
+    }
+    let path = request.path.clone();
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    match (request.method.as_str(), segments.as_slice()) {
+        ("GET", ["api", "volumes"]) => {
+            let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+            match ledger.list_volumes() {
+                Ok(volumes) => Response::json(200, &volumes),
+                Err(err) => error_response(500, &err.to_string()),
+            }
+        }
+        ("POST", ["api", "volumes"]) => create_volume_handler(state, &request).await,
+        ("POST", ["api", "volumes", id, action]) => {
+            let Ok(id) = id.parse::<i64>() else {
+                return error_response(400, "ボリューム ID の形式が不正です");
+            };
+            volume_op(state, id, action, &request).await
+        }
+        _ => error_response(404, "not found"),
+    }
+}
+
+/// ボリューム ID からボリュームと配置先ノードを引く。
+fn resolve_volume(
+    state: &ControllerState,
+    id: i64,
+) -> Result<(VolumeRecord, NodeRecord), Response> {
+    let volume = {
+        let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+        match ledger.get_volume(id) {
+            Ok(Some(volume)) => volume,
+            Ok(None) => return Err(error_response(404, "ボリュームが台帳にありません")),
+            Err(err) => return Err(error_response(500, &err.to_string())),
+        }
+    };
+    let node_name = volume
+        .node_name
+        .clone()
+        .ok_or_else(|| error_response(500, "ボリュームに配置先ノードがありません"))?;
+    let node = resolve_node(state, &node_name)?;
+    Ok((volume, node))
+}
+
+/// ボリュームのデータ鍵を鍵ストアから取り出す（Base64 で返す）。
+///
+/// 鍵そのものは台帳に無いため、鍵識別子を経由して鍵ストアから引く。
+/// 平文の鍵は、この関数の戻り値と mTLS のボディの中にしか現れない。
+fn volume_data_key_b64(state: &ControllerState, volume: &VolumeRecord) -> Result<String, Response> {
+    let key_id = volume
+        .encryption_key_id
+        .clone()
+        .ok_or_else(|| error_response(500, "ボリュームに鍵識別子がありません"))?;
+    let keys = state.keys.lock().expect("鍵ストアロックが壊れています");
+    match keys.volume_key(&key_id) {
+        Ok(Some(data_key)) => Ok(base64::engine::general_purpose::STANDARD.encode(data_key)),
+        Ok(None) => Err(error_response(500, "鍵ストアにボリューム鍵がありません")),
+        Err(err) => Err(error_response(500, &err.to_string())),
+    }
+}
+
+/// ボリュームを開く（鍵をエージェントへ渡し、LUKS open＋マウントさせる）。
+///
+/// 既に開いていても成功する（エージェント側で冪等）。
+/// 戻り値はエージェントが返した実体情報（マウントパスを含む）。
+async fn ensure_volume_open(
+    state: &ControllerState,
+    node: &NodeRecord,
+    volume: &VolumeRecord,
+) -> Result<VolumeInfo, Response> {
+    let key_b64 = volume_data_key_b64(state, volume)?;
+    let path = format!("/volumes/{}/open", volume.name);
+    let (status, body) = agent_post(state, node, &path, &VolumeOpenOp { key_b64 }).await?;
+    let value = agent_json(status, &body)?;
+    serde_json::from_value(value)
+        .map_err(|err| error_response(502, &format!("エージェント応答の解析に失敗しました: {}", err)))
+}
+
+/// ボリュームの作成（配置決定→鍵生成→台帳登録→エージェントで実体化）。
+///
+/// エージェントでの実体化に失敗した場合は、台帳と鍵ストアを巻き戻して
+/// エラーを返す（半端な定義を残さない。エージェント側も作りかけを片付ける）。
+async fn create_volume_handler(state: &ControllerState, request: &Request) -> Response {
+    let req: CreateVolumeRequest = match serde_json::from_slice(&request.body) {
+        Ok(req) => req,
+        Err(err) => return error_response(400, &err.to_string()),
+    };
+    if !valid_volume_name(&req.name) {
+        return error_response(400, "ボリューム名が規則に合いません");
+    }
+    if let Err(err) = volumes::validate_volume_size(req.size_bytes) {
+        return error_response(400, &err.to_string());
+    }
+
+    // 配置決定：ノード一覧と、各ノードの予約済み容量から決める。
+    let (node_name, nodes) = {
+        let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+        if ledger
+            .get_volume_by_name(&req.name)
+            .map(|found| found.is_some())
+            .unwrap_or(false)
+        {
+            return error_response(409, "同名のボリュームが既にあります");
+        }
+        let nodes = match ledger.list_nodes() {
+            Ok(nodes) => nodes,
+            Err(err) => return error_response(500, &err.to_string()),
+        };
+        let mut reserved = Vec::new();
+        for node in &nodes {
+            match ledger.reserved_bytes_on_node(&node.name) {
+                Ok(bytes) => reserved.push((node.name.clone(), bytes)),
+                Err(err) => return error_response(500, &err.to_string()),
+            }
+        }
+        match volumes::choose_volume_node(&nodes, &reserved, req.size_bytes, req.node.as_deref()) {
+            Some(name) => (name, nodes),
+            None => return error_response(400, "収まるノードがありません（空き容量不足）"),
+        }
+    };
+    let node = match nodes.iter().find(|n| n.name == node_name) {
+        Some(node) => node.clone(),
+        None => return error_response(500, "配置先ノードが引けません"),
+    };
+
+    // 鍵生成→台帳登録→エージェント実体化の順。失敗したら巻き戻す。
+    let (key_id, data_key) = {
+        let mut keys = state.keys.lock().expect("鍵ストアロックが壊れています");
+        match keys.create_volume_key(&req.name) {
+            Ok(pair) => pair,
+            Err(err) => return error_response(500, &err.to_string()),
+        }
+    };
+    let volume = {
+        let mut ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+        match ledger.create_volume_record(
+            &req.name,
+            req.size_bytes,
+            &node_name,
+            Some(&key_id),
+            None,
+        ) {
+            Ok(volume) => volume,
+            Err(err) => {
+                let mut keys = state.keys.lock().expect("鍵ストアロックが壊れています");
+                let _ = keys.remove_volume_key(&key_id);
+                return error_response(500, &err.to_string());
+            }
+        }
+    };
+    let op = VolumeCreateOp {
+        name: req.name.clone(),
+        size_bytes: req.size_bytes,
+        key_b64: Some(base64::engine::general_purpose::STANDARD.encode(&data_key)),
+    };
+    let created = match agent_post(state, &node, "/volumes/create", &op).await {
+        Ok((status, body)) => match agent_json(status, &body) {
+            Ok(value) => serde_json::from_value::<VolumeInfo>(value).map_err(|err| {
+                error_response(502, &format!("エージェント応答の解析に失敗しました: {}", err))
+            }),
+            Err(response) => Err(response),
+        },
+        Err(response) => Err(response),
+    };
+    match created {
+        Ok(info) => {
+            let mut ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+            let _ = ledger.set_volume_path(volume.id, &info.path);
+            match ledger.set_volume_state(volume.id, "active") {
+                Ok(()) => match ledger.get_volume(volume.id) {
+                    Ok(Some(record)) => Response::json(201, &record),
+                    Ok(None) => error_response(500, "作成したボリュームが読み戻せません"),
+                    Err(err) => error_response(500, &err.to_string()),
+                },
+                Err(err) => error_response(500, &err.to_string()),
+            }
+        }
+        Err(response) => {
+            // 巻き戻し：台帳の行と鍵ストアのエントリを消す。
+            let mut ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+            let _ = ledger.delete_volume(volume.id);
+            let mut keys = state.keys.lock().expect("鍵ストアロックが壊れています");
+            let _ = keys.remove_volume_key(&key_id);
+            response
+        }
+    }
+}
+
+/// ボリュームへの操作（open / close / remove / mount / unmount）。
+async fn volume_op(
+    state: &ControllerState,
+    id: i64,
+    action: &str,
+    request: &Request,
+) -> Response {
+    let (volume, node) = match resolve_volume(state, id) {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+    match action {
+        "open" => match ensure_volume_open(state, &node, &volume).await {
+            Ok(info) => {
+                let mut ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+                let _ = ledger.set_volume_path(id, &info.path);
+                Response::json(200, &serde_json::json!({"volume": volume, "entity": info}))
+            }
+            Err(response) => response,
+        },
+        "close" => {
+            let path = format!("/volumes/{}/close", volume.name);
+            match agent_post(state, &node, &path, &serde_json::json!({})).await {
+                Ok((status, body)) => match agent_json(status, &body) {
+                    Ok(info) => Response::json(
+                        200,
+                        &serde_json::json!({"volume_id": id, "entity": info}),
+                    ),
+                    Err(response) => response,
+                },
+                Err(response) => response,
+            }
+        }
+        "remove" => {
+            if !volume.used_by.is_empty() {
+                return error_response(
+                    409,
+                    &format!(
+                        "配置が使っているボリュームは削除できません: {}",
+                        volume.used_by.join(", ")
+                    ),
+                );
+            }
+            let path = format!("/volumes/{}/remove", volume.name);
+            match agent_post(state, &node, &path, &serde_json::json!({})).await {
+                Ok((status, body)) => match agent_json(status, &body) {
+                    Ok(_) => {
+                        let mut ledger =
+                            state.ledger.lock().expect("台帳ロックが壊れています");
+                        if let Err(err) = ledger.delete_volume(id) {
+                            return error_response(500, &err.to_string());
+                        }
+                        if let Some(key_id) = &volume.encryption_key_id {
+                            let mut keys =
+                                state.keys.lock().expect("鍵ストアロックが壊れています");
+                            let _ = keys.remove_volume_key(key_id);
+                        }
+                        Response::json(
+                            200,
+                            &serde_json::json!({"ok": true, "removed": volume.name}),
+                        )
+                    }
+                    Err(response) => response,
+                },
+                Err(response) => response,
+            }
+        }
+        "mount" => {
+            let req: VolumeMountRequest = match serde_json::from_slice(&request.body) {
+                Ok(req) => req,
+                Err(err) => return error_response(400, &err.to_string()),
+            };
+            // 書き込みマウントの排他はエージェントが実状態（稼働中コンテナ）で
+            // 判定する。ここでは台帳の意図（desired_state）でも先に弾く。
+            if !req.read_only {
+                let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+                let running_use = match ledger.list_placements() {
+                    Ok(placements) => placements.iter().any(|placement| {
+                        placement.desired_state == "running"
+                            && placement.spec.volumes.iter().any(|mount| {
+                                cluster_volume_name(&mount.source) == Some(volume.name.as_str())
+                            })
+                    }),
+                    Err(err) => return error_response(500, &err.to_string()),
+                };
+                if running_use {
+                    return error_response(
+                        409,
+                        "稼働予定の配置が使っているため、書き込みの一時マウントはできません",
+                    );
+                }
+            }
+            let path = format!("/volumes/{}/mount", volume.name);
+            match agent_post(state, &node, &path, &req).await {
+                Ok((status, body)) => match agent_json(status, &body) {
+                    Ok(info) => Response::json(
+                        200,
+                        &serde_json::json!({
+                            "volume": volume.name,
+                            "node": node.name,
+                            "temp_mount": info,
+                        }),
+                    ),
+                    Err(response) => response,
+                },
+                Err(response) => response,
+            }
+        }
+        "unmount" => {
+            let path = format!("/volumes/{}/unmount", volume.name);
+            match agent_post(state, &node, &path, &serde_json::json!({})).await {
+                Ok((status, body)) => match agent_json(status, &body) {
+                    Ok(_) => Response::json(
+                        200,
+                        &serde_json::json!({"ok": true, "unmounted": volume.name}),
+                    ),
+                    Err(response) => response,
+                },
+                Err(response) => response,
+            }
+        }
+        _ => error_response(404, "not found"),
+    }
+}
+
 /// `issue`: CSR に署名し、証明書を指定ファイルへ書き、台帳へ記録する。
 ///
 /// 使い方: `issue --config <path> --name <ノード名> --ip <Tailscale IP>
@@ -675,11 +1086,19 @@ fn issue(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `nodes`: 台帳のノード一覧を整形して表示する。
-fn nodes(args: &[String]) -> Result<()> {
+/// `nodes`: ノード一覧を整形して表示する。
+///
+/// 台帳ファイルは直接開かず、稼働中コントローラの API から取得する。
+/// 稼働中のコントローラが開いている台帳（WAL）へ別プロセスが接続すると、
+/// WAL ファイルが切り離されて稼働側から見えなくなる事故が実機で確認された
+/// ため、読み取り系 CLI はすべて API 経由に統一する（PHASE3.md 参照）。
+/// 直接台帳を開くのは、サービス停止中に使う `issue` / `promote` だけ。
+async fn nodes(args: &[String]) -> Result<()> {
     let config = ControllerConfig::load(&config_path(args)?)?;
-    let ledger = Ledger::open(&config.ledger_path())?;
-    let nodes = ledger.list_nodes()?;
+    let (status, value) = cli_get(&config, "/api/nodes").await?;
+    cli_check(status, &value)?;
+    let nodes: Vec<NodeRecord> =
+        serde_json::from_value(value).context("ノード一覧の形式が不正です")?;
     if nodes.is_empty() {
         println!("登録ノードはありません");
         return Ok(());
@@ -818,6 +1237,115 @@ async fn placement_action(command: &str, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// 容量表記（バイト数、または `M`/`G` 接尾辞＝MiB/GiB）をバイト数へ変換する。
+fn parse_size(text: &str) -> Result<u64> {
+    let (digits, multiplier) = if let Some(prefix) = text.strip_suffix(['G', 'g']) {
+        (prefix, 1024u64 * 1024 * 1024)
+    } else if let Some(prefix) = text.strip_suffix(['M', 'm']) {
+        (prefix, 1024u64 * 1024)
+    } else if let Some(prefix) = text.strip_suffix(['K', 'k']) {
+        (prefix, 1024u64)
+    } else {
+        (text, 1)
+    };
+    let value: u64 = digits
+        .trim()
+        .parse()
+        .with_context(|| format!("容量の形式が不正です: {}", text))?;
+    value
+        .checked_mul(multiplier)
+        .context("容量が大きすぎます")
+}
+
+/// `volume-create`: ボリュームの作成をコントローラへ依頼する。
+///
+/// 使い方: `volume-create --config <path> --name <名前> --size <容量> [--node <ノード名>]`
+/// 容量はバイト数、または `512M` / `2G`（MiB / GiB）の表記。
+async fn volume_create(args: &[String]) -> Result<()> {
+    let config = ControllerConfig::load(&config_path(args)?)?;
+    let name = flag_value(args, "--name")?;
+    let size_bytes = parse_size(&flag_value(args, "--size")?)?;
+    let node = flag_value(args, "--node").ok();
+    let request = CreateVolumeRequest {
+        name,
+        size_bytes,
+        node,
+    };
+    let (status, value) = cli_post(&config, "/api/volumes", &request).await?;
+    cli_check(status, &value)?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+/// `volumes`: 台帳のボリューム一覧を表示する。
+async fn volumes_list(args: &[String]) -> Result<()> {
+    let config = ControllerConfig::load(&config_path(args)?)?;
+    let (status, value) = cli_get(&config, "/api/volumes").await?;
+    cli_check(status, &value)?;
+    let list: Vec<VolumeRecord> =
+        serde_json::from_value(value).context("ボリューム一覧の形式が不正です")?;
+    if list.is_empty() {
+        println!("ボリュームはありません");
+        return Ok(());
+    }
+    for volume in list {
+        println!(
+            "id={} name={} node={} size={} usage={} state={} entity={} used_by={}",
+            volume.id,
+            volume.name,
+            volume.node_name.as_deref().unwrap_or("-"),
+            volume
+                .size_bytes
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into()),
+            volume
+                .usage_bytes
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into()),
+            volume.state,
+            volume.entity_state,
+            if volume.used_by.is_empty() {
+                "-".to_string()
+            } else {
+                volume.used_by.join(",")
+            },
+        );
+    }
+    Ok(())
+}
+
+/// `volume-open` / `volume-close` / `volume-remove` / `volume-unmount`:
+/// ボリュームへの操作をコントローラへ依頼する。
+///
+/// 使い方: `<コマンド> --config <path> --id <ボリュームID>`
+async fn volume_action(command: &str, args: &[String]) -> Result<()> {
+    let config = ControllerConfig::load(&config_path(args)?)?;
+    let id = flag_value(args, "--id")?;
+    let action = command.strip_prefix("volume-").unwrap_or(command);
+    let path = format!("/api/volumes/{}/{}", id, action);
+    let (status, value) = cli_post(&config, &path, &serde_json::json!({})).await?;
+    cli_check(status, &value)?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+/// `volume-mount`: 一時マウントをコントローラへ依頼し、マウント先を表示する。
+///
+/// 使い方: `volume-mount --config <path> --id <ボリュームID> [--read-only]`
+/// 書き込みマウントは、使用中（稼働予定／稼働中のコンテナが掴んでいる）
+/// ボリュームでは拒否される。読み取り専用は `--read-only` で並行に付けられる。
+async fn volume_mount(args: &[String]) -> Result<()> {
+    let config = ControllerConfig::load(&config_path(args)?)?;
+    let id = flag_value(args, "--id")?;
+    let read_only = args.iter().any(|a| a == "--read-only");
+    let path = format!("/api/volumes/{}/mount", id);
+    let request = VolumeMountRequest { read_only };
+    let (status, value) = cli_post(&config, &path, &request).await?;
+    cli_check(status, &value)?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
 /// `logs`: 配置済みコンテナのログを表示する。
 ///
 /// 使い方: `logs --config <path> --id <配置ID> [--tail <行数>]`
@@ -835,4 +1363,21 @@ async fn logs(args: &[String]) -> Result<()> {
     }
     print!("{}", String::from_utf8_lossy(&raw));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 容量表記の変換（バイト数と接尾辞）が想定どおりであることを確かめる。
+    #[test]
+    fn parse_size_forms() {
+        assert_eq!(parse_size("1024").unwrap(), 1024);
+        assert_eq!(parse_size("512M").unwrap(), 512 * 1024 * 1024);
+        assert_eq!(parse_size("2G").unwrap(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(parse_size("64K").unwrap(), 64 * 1024);
+        assert!(parse_size("abc").is_err());
+        assert!(parse_size("").is_err());
+        assert!(parse_size("-1").is_err());
+    }
 }

@@ -84,6 +84,14 @@ pub struct AgentConfig {
     /// 定期報告の間隔（秒）。省略時は 60。
     #[serde(default = "default_report_interval")]
     pub report_interval_secs: u64,
+    /// ボリューム実体を置くディレクトリ（フェーズ3）。省略時は
+    /// 状態ディレクトリ配下の `volumes`。
+    ///
+    /// 中身のレイアウトは `<dir>/<名前>` がマウントポイント、
+    /// `<dir>/.backing/<名前>.luks` が LUKS の実体ファイル、
+    /// `<dir>/.tmp/<名前>` が一時マウント先。
+    #[serde(default)]
+    pub volumes_dir: Option<PathBuf>,
 }
 
 /// エージェントの既定ポート。
@@ -190,5 +198,27 @@ impl AgentConfig {
     /// CA 証明書（PEM）のパス。コントローラから受け取って置く。
     pub fn ca_cert_path(&self) -> PathBuf {
         self.state_dir.join("ca.crt")
+    }
+
+    /// ボリューム実体を置くディレクトリ（設定が無ければ状態ディレクトリ配下）。
+    pub fn volumes_dir(&self) -> PathBuf {
+        self.volumes_dir
+            .clone()
+            .unwrap_or_else(|| self.state_dir.join("volumes"))
+    }
+
+    /// ボリュームのマウントポイント（`<volumes_dir>/<名前>`）。
+    pub fn volume_mount_path(&self, name: &str) -> PathBuf {
+        self.volumes_dir().join(name)
+    }
+
+    /// ボリュームの LUKS 実体ファイル（`<volumes_dir>/.backing/<名前>.luks`）。
+    pub fn volume_backing_path(&self, name: &str) -> PathBuf {
+        self.volumes_dir().join(".backing").join(format!("{}.luks", name))
+    }
+
+    /// ボリュームの一時マウント先（`<volumes_dir>/.tmp/<名前>`）。
+    pub fn volume_temp_mount_path(&self, name: &str) -> PathBuf {
+        self.volumes_dir().join(".tmp").join(name)
     }
 }

@@ -14,3 +14,6 @@ controller_ip = "100.64.0.10"
 controller_port = 47620
 # 定期報告の間隔（秒）
 report_interval_secs = 60
+# ボリューム実体を置くディレクトリ（フェーズ3）。省略時は状態ディレクトリ配下の volumes。
+# 中は <名前> がマウントポイント、.backing/<名前>.luks が実体ファイル、.tmp/<名前> が一時マウント先。
+# volumes_dir = "/var/lib/liru-cluster-agent/volumes"

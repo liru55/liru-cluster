@@ -343,6 +343,53 @@ pub async fn remove_container(name: &str, force: bool) -> Result<()> {
     }
 }
 
+/// `/containers/json` の応答 1 件分（必要な項目だけ）。
+#[derive(Debug, Deserialize)]
+struct ListEntry {
+    #[serde(rename = "Id")]
+    id: String,
+}
+
+/// inspect 応答の Mounts 部分（1 件分）。
+#[derive(Debug, Deserialize)]
+struct InspectMount {
+    #[serde(rename = "Source")]
+    source: String,
+}
+
+/// inspect 応答のうち Mounts だけを読む形。
+#[derive(Debug, Deserialize)]
+struct InspectMounts {
+    #[serde(rename = "Mounts")]
+    mounts: Vec<InspectMount>,
+}
+
+/// 稼働中コンテナのいずれかが、指定パスをマウント元に使っているか。
+///
+/// ボリュームの一時マウントで「単一書き手」の前提を守るための確認に使う
+/// （`volume::mount_temp`）。一覧は稼働中のみ（`all=0` が Docker の既定）。
+pub async fn any_running_container_uses_path(path: &str) -> Result<bool> {
+    let (status, body) = docker_request("GET", "/containers/json", None).await?;
+    if status != 200 {
+        return Err(docker_error(status, &body));
+    }
+    let entries: Vec<ListEntry> =
+        serde_json::from_slice(&body).context("コンテナ一覧の解析に失敗しました")?;
+    for entry in entries {
+        let (status, body) =
+            docker_request("GET", &format!("/containers/{}/json", entry.id), None).await?;
+        if status != 200 {
+            return Err(docker_error(status, &body));
+        }
+        let parsed: InspectMounts =
+            serde_json::from_slice(&body).context("inspect 応答の解析に失敗しました")?;
+        if parsed.mounts.iter().any(|mount| mount.source == path) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// コンテナのログ（標準出力＋標準エラー、末尾 `tail` 行）をテキストで返す。
 pub async fn container_logs(name: &str, tail: u32) -> Result<String> {
     let path = format!(

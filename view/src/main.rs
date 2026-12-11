@@ -3,9 +3,9 @@
 //! 役割は「見るだけ」の最小画面の提供（フェーズ1残件・フェーズ2後半）：
 //! - バックエンド API は Liru Runtime の `liru-api` Router で定義する
 //!   （transport 非依存の形を保つ。本体コントローラの API とは別物）。
-//! - データはコントローラの API（`GET /api/nodes` / `GET /api/containers`）から
-//!   mTLS で定期取得し、手元のキャッシュから返す。取得に失敗した場合は
-//!   最後に成功した内容を「古い可能性あり」として出し続ける。
+//! - データはコントローラの API（`GET /api/nodes` / `GET /api/containers` /
+//!   `GET /api/volumes`）から mTLS で定期取得し、手元のキャッシュから返す。
+//!   取得に失敗した場合は最後に成功した内容を「古い可能性あり」として出し続ける。
 //! - フロントエンドは @liru/runtime で作った静的アセット（front/ のビルド成果物）。
 //!   静的ファイルの配信だけは、ホスト側の薄い HTTP アダプタが担う
 //!   （liru-transport の HTTP アダプタは本文を JSON に固定するため、
@@ -125,6 +125,8 @@ struct ViewCache {
     nodes: Option<Value>,
     /// コンテナ一覧（同上）。
     containers: Option<Value>,
+    /// ボリューム一覧（同上、フェーズ3）。
+    volumes: Option<Value>,
     /// 最後に取得に成功した時刻（RFC 3339、UTC）。
     fetched_at: Option<String>,
     /// 直近の取得が失敗しているか（表示は前回の内容のまま）。
@@ -160,18 +162,31 @@ async fn refresh_loop(
         let nodes = fetch_json(&tls, controller_ip, controller_port, "/api/nodes").await;
         let containers =
             fetch_json(&tls, controller_ip, controller_port, "/api/containers").await;
-        match (nodes, containers) {
-            (Ok(nodes), Ok(containers)) => {
-                let mut cache = cache.write().expect("キャッシュロックが壊れています");
-                cache.nodes = Some(nodes);
-                cache.containers = Some(containers);
-                cache.fetched_at = Some(now_rfc3339());
-                cache.stale = false;
+        let volumes = fetch_json(&tls, controller_ip, controller_port, "/api/volumes").await;
+        // 取得できたものだけを個別に更新する。1 系統の失敗で他の表示まで
+        // 止めない（フェーズ3でボリューム取得が 403 になり、ノード表示まで
+        // 全て止まった事故の再発防止）。ノード一覧が取れた時点で取得時刻を
+        // 進め、いずれかが失敗していれば stale を立てる。
+        // ロックの保持範囲をこのブロック内に閉じる（await をまたがない）。
+        {
+            let mut cache = cache.write().expect("キャッシュロックが壊れています");
+            let mut all_ok = true;
+            match nodes {
+                Ok(nodes) => {
+                    cache.nodes = Some(nodes);
+                    cache.fetched_at = Some(now_rfc3339());
+                }
+                Err(_) => all_ok = false,
             }
-            _ => {
-                let mut cache = cache.write().expect("キャッシュロックが壊れています");
-                cache.stale = true;
+            match containers {
+                Ok(containers) => cache.containers = Some(containers),
+                Err(_) => all_ok = false,
             }
+            match volumes {
+                Ok(volumes) => cache.volumes = Some(volumes),
+                Err(_) => all_ok = false,
+            }
+            cache.stale = !all_ok;
         }
         tokio::time::sleep(std::time::Duration::from_secs(REFRESH_INTERVAL_SECS)).await;
     }
@@ -181,6 +196,7 @@ async fn refresh_loop(
 fn build_router(cache: Arc<RwLock<ViewCache>>) -> Router {
     let nodes_cache = cache.clone();
     let containers_cache = cache.clone();
+    let volumes_cache = cache.clone();
     let status_cache = cache;
     Router::new()
         .get("/api/nodes", move |_req: &Request| {
@@ -197,6 +213,16 @@ fn build_router(cache: Arc<RwLock<ViewCache>>) -> Router {
                 .expect("キャッシュロックが壊れています");
             match &cache.containers {
                 Some(containers) => Ok(Response::json(containers.clone())),
+                None => Err(ApiError::internal("まだコントローラから取得できていません")
+                    .with_status(503)),
+            }
+        })
+        .get("/api/volumes", move |_req: &Request| {
+            let cache = volumes_cache
+                .read()
+                .expect("キャッシュロックが壊れています");
+            match &cache.volumes {
+                Some(volumes) => Ok(Response::json(volumes.clone())),
                 None => Err(ApiError::internal("まだコントローラから取得できていません")
                     .with_status(503)),
             }
@@ -238,6 +264,7 @@ async fn serve(args: &[String]) -> Result<()> {
     let cache = Arc::new(RwLock::new(ViewCache {
         nodes: None,
         containers: None,
+        volumes: None,
         fetched_at: None,
         stale: true,
     }));
@@ -432,20 +459,27 @@ mod tests {
         let cache = Arc::new(RwLock::new(ViewCache {
             nodes: None,
             containers: None,
+            volumes: None,
             fetched_at: None,
             stale: true,
         }));
         let router = build_router(cache.clone());
         let response = router.dispatch(&Request::get("/api/nodes"));
         assert_eq!(response.status, 503);
+        let response = router.dispatch(&Request::get("/api/volumes"));
+        assert_eq!(response.status, 503);
 
         {
             let mut cache = cache.write().unwrap();
             cache.nodes = Some(json!([{"name": "node-a"}]));
             cache.containers = Some(json!([]));
+            cache.volumes = Some(json!([{"name": "vol-a"}]));
             cache.fetched_at = Some("2026-12-11T00:00:00Z".to_string());
             cache.stale = false;
         }
+        let response = router.dispatch(&Request::get("/api/volumes"));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, json!([{"name": "vol-a"}]));
         let response = router.dispatch(&Request::get("/api/nodes"));
         assert_eq!(response.status, 200);
         assert_eq!(response.body, json!([{"name": "node-a"}]));

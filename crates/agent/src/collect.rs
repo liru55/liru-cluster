@@ -17,10 +17,15 @@ const DOCKER_SOCKET: &str = "/var/run/docker.sock";
 /// このノードの報告を組み立てる。
 ///
 /// `name` と `tailscale_ip`、`agent_port` は設定から受け取る（コードに固有情報を持たない）。
-pub async fn collect_report(name: &str, tailscale_ip: &str, agent_port: u16) -> Result<NodeReport> {
+/// ボリューム実体の一覧は `volume` モジュールから取る（フェーズ3）。
+/// 実体の走査に失敗しても報告自体は失敗させない（生存報告を優先する）。
+pub async fn collect_report(
+    config: &liru_cluster_common::config::AgentConfig,
+    tailscale_ip: &str,
+) -> Result<NodeReport> {
     let (docker_version, containers) = docker_info().await;
     Ok(NodeReport {
-        name: name.to_string(),
+        name: config.name.clone(),
         tailscale_ip: tailscale_ip.to_string(),
         docker_version,
         cpu_cores: cpu_cores(),
@@ -28,7 +33,8 @@ pub async fn collect_report(name: &str, tailscale_ip: &str, agent_port: u16) -> 
         disk_total_bytes: disk_stat().0,
         disk_free_bytes: disk_stat().1,
         containers,
-        agent_port,
+        agent_port: config.port,
+        volumes: crate::volume::list_volumes(config),
     })
 }
 

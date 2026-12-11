@@ -33,6 +33,11 @@ pub struct NodeReport {
     /// 旧版エージェントの報告には含まれないため、欠けた場合は既定値 47610 とみなす。
     #[serde(default = "default_agent_port")]
     pub agent_port: u16,
+    /// そのノードに実体があるボリュームの一覧（フェーズ3）。
+    ///
+    /// 旧版エージェントの報告には含まれないため、欠けた場合は空とみなす。
+    #[serde(default)]
+    pub volumes: Vec<VolumeInfo>,
 }
 
 /// エージェント待ち受けポートの既定値（設定ファイルの既定値と揃える）。
@@ -257,4 +262,150 @@ pub fn valid_container_name(name: &str) -> bool {
         _ => return false,
     }
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// ボリューム名が規則に合っているか。
+///
+/// ボリューム名は、ノード上のファイル名・LUKS マッパー名・マウントパスに
+/// そのまま使うため、コンテナ名と同じ規則で縛る（パス注入と名前空間の
+/// 衝突を防ぐ）。コントローラ（受け付け時）とエージェント（実行時）の
+/// 両方で確認する。
+pub fn valid_volume_name(name: &str) -> bool {
+    valid_container_name(name)
+}
+
+/// 配置定義でクラスタボリュームを指すときのマウント元接頭辞。
+///
+/// `ContainerSpec.volumes[].source` が `cluster:<ボリューム名>` の形なら、
+/// コントローラが台帳のボリュームへ解決し、エージェントへ送る前に
+/// ノード上の実マウントパスへ書き換える。通常の Docker ボリューム名や
+/// ホストパスは、この接頭辞が無いのでそのまま通る。
+pub const CLUSTER_VOLUME_PREFIX: &str = "cluster:";
+
+/// マウント元がクラスタボリューム参照なら、そのボリューム名を返す。
+pub fn cluster_volume_name(source: &str) -> Option<&str> {
+    source.strip_prefix(CLUSTER_VOLUME_PREFIX)
+}
+
+/// エージェントが報告する、ノード上のボリューム実体 1 件分（フェーズ3）。
+///
+/// 実体は LUKS（ファイルバック）＋ ext4 で、開いている間だけ
+/// `path` にマウントされて見える。閉じている間の `usage_bytes` は
+/// 分からないため `None`。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VolumeInfo {
+    /// ボリューム名。
+    pub name: String,
+    /// 容量（バイト）。実体のファイルサイズから取る。
+    pub size_bytes: u64,
+    /// 使用量（バイト）。マウント中のみ分かる。閉じている間は `None`。
+    pub usage_bytes: Option<u64>,
+    /// 実体の状態（`open` = LUKS が開いてマウント中 / `closed` = 閉じている）。
+    pub entity_state: String,
+    /// ノード上のマウントパス（開いているときの見え方。パス自体は常に同じ）。
+    pub path: String,
+    /// 一時マウントが有効な場合、その情報。
+    pub temp_mount: Option<TempMountInfo>,
+}
+
+/// 一時マウント 1 件分（運用者の作業用。DESIGN.md 第5.2節の要件）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TempMountInfo {
+    /// ノード上の一時マウントパス。
+    pub path: String,
+    /// 読み取り専用かどうか。
+    pub read_only: bool,
+}
+
+/// 台帳に記録されたボリューム 1 件分。
+///
+/// `GET /api/volumes` とコントローラ CLI、クラスタビューで使う。
+/// 鍵そのものは含めない（持つのは識別子 `encryption_key_id` だけ）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VolumeRecord {
+    /// 台帳上の ID。
+    pub id: i64,
+    /// ボリューム名。
+    pub name: String,
+    /// 容量（バイト）。
+    pub size_bytes: Option<u64>,
+    /// 実体のあるノード名。未配置なら `None`。
+    pub node_name: Option<String>,
+    /// 複製先ノード名（将来のミラー用。今は常に `None`）。
+    pub replica_node_name: Option<String>,
+    /// 暗号化キーの識別子。鍵そのものは台帳に入れない。
+    pub encryption_key_id: Option<String>,
+    /// 台帳上の状態（`active` / `creating` 等）。
+    pub state: String,
+    /// 実体の状態（エージェント報告の写し：`open` / `closed` / `unknown`）。
+    pub entity_state: String,
+    /// 使用量（バイト）。報告で分かった分だけ。
+    pub usage_bytes: Option<u64>,
+    /// ノード上のマウントパス。
+    pub path: Option<String>,
+    /// このボリュームを使っている配置（`<ノード名>/<コンテナ名>` の形）。
+    /// 配置定義（placements）から導出する。
+    pub used_by: Vec<String>,
+    /// 作成時刻（RFC 3339、UTC）。
+    pub created_at: String,
+    /// 更新時刻（RFC 3339、UTC）。
+    pub updated_at: String,
+}
+
+/// ボリューム作成リクエスト（コントローラ API 用）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CreateVolumeRequest {
+    /// ボリューム名。
+    pub name: String,
+    /// 容量（バイト）。
+    pub size_bytes: u64,
+    /// 配置先ノード名。`None` ならコントローラが配置を決める
+    /// （空き容量と既存ボリュームの予約量から、単純に一番余裕のあるノード）。
+    #[serde(default)]
+    pub node: Option<String>,
+}
+
+/// コントローラ→エージェントのボリューム作成指示。
+///
+/// `key_b64` はボリュームのデータ鍵（Base64）。mTLS 越しにだけ渡し、
+/// エージェントはディスクへ保存しない（LUKS の初期化と open に使うだけ）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VolumeCreateOp {
+    /// ボリューム名。
+    pub name: String,
+    /// 容量（バイト）。
+    pub size_bytes: u64,
+    /// データ鍵（Base64）。暗号化しないボリュームは将来用に `None` を許すが、
+    /// 現行の作成経路では常に渡す。
+    pub key_b64: Option<String>,
+}
+
+/// コントローラ→エージェントのボリューム open 指示（鍵の再配送）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VolumeOpenOp {
+    /// データ鍵（Base64）。
+    pub key_b64: String,
+}
+
+/// 一時マウントの指示（コントローラ API／エージェント共通）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VolumeMountRequest {
+    /// 読み取り専用でマウントするか。
+    /// 書き込みマウントは、使用中（稼働中コンテナが掴んでいる）場合は拒否される。
+    pub read_only: bool,
+}
+
+/// ボリュームのデータ鍵から LUKS のパスフレーズ表現を作る。
+///
+/// データ鍵はコントローラが生成する乱数バイト列で、そのままでは
+/// cryptsetup の標準入力へ渡しにくい（バイナリ・改行の扱いが曖昧）ため、
+/// 16 進文字列をパスフレーズとして使う取り決めにする。
+/// コントローラ（鍵の生成側）とエージェント（LUKS を開く側）で同じ
+/// 変換を使う必要があるため、共通側に置く。
+pub fn volume_key_passphrase(data_key: &[u8]) -> String {
+    let mut out = String::with_capacity(data_key.len() * 2);
+    for byte in data_key {
+        out.push_str(&format!("{:02x}", byte));
+    }
+    out
 }

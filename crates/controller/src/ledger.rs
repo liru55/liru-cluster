@@ -11,12 +11,13 @@
 use anyhow::{Context, Result};
 use liru_cluster_common::timeutil::now_rfc3339;
 use liru_cluster_common::types::{
-    ContainerRecord, ContainerSpec, NodeRecord, NodeReport, PlacementRecord,
+    cluster_volume_name, ContainerRecord, ContainerSpec, NodeRecord, NodeReport, PlacementRecord,
+    VolumeRecord,
 };
 use rusqlite::{params, Connection};
 
 /// 台帳スキーマの現行版数。
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// 台帳への接続を表す型。操作はすべてこの型のメソッド経由で行う。
 pub struct Ledger {
@@ -73,6 +74,15 @@ impl Ledger {
             self.conn
                 .execute_batch(SCHEMA_V2)
                 .context("スキーマ v2 の適用に失敗しました")?;
+            self.conn
+                .pragma_update(None, "user_version", 2)
+                .context("スキーマ版数の更新に失敗しました")?;
+        }
+        if version < 3 {
+            // v3: ボリュームへ実体の状態・使用量・マウントパスを持たせる（フェーズ3）。
+            self.conn
+                .execute_batch(SCHEMA_V3)
+                .context("スキーマ v3 の適用に失敗しました")?;
             self.conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .context("スキーマ版数の更新に失敗しました")?;
@@ -161,6 +171,24 @@ impl Ledger {
                     container.docker_id,
                     container.state,
                     now,
+                ],
+            )?;
+        }
+
+        // ボリューム実体の状態・使用量は、台帳の定義へ報告の写しとして反映する
+        // （定義そのものはコントローラが正。報告に無いボリューム行は作らない）。
+        for volume in &report.volumes {
+            tx.execute(
+                "UPDATE volumes SET entity_state = ?1, usage_bytes = ?2, path = ?3,
+                        updated_at = ?4
+                 WHERE primary_node_id = ?5 AND name = ?6",
+                params![
+                    volume.entity_state,
+                    volume.usage_bytes.map(|v| v as i64),
+                    volume.path,
+                    now,
+                    node_id,
+                    volume.name,
                 ],
             )?;
         }
@@ -344,18 +372,175 @@ impl Ledger {
         Ok(())
     }
 
-    /// ボリュームを作成する（フェーズ 3 の受け皿。鍵は識別子のみを持つ）。
-    pub fn create_volume(&mut self, name: &str, encryption_key_id: Option<&str>) -> Result<i64> {
+    /// ボリュームの定義を台帳へ作る（フェーズ3）。
+    ///
+    /// 状態は `creating` で作り、エージェントでの実体化が済んだら
+    /// [`Ledger::set_volume_state`] で `active` へ進める。
+    /// 鍵は識別子のみを持ち、実体はコントローラの鍵ストア側にある。
+    pub fn create_volume_record(
+        &mut self,
+        name: &str,
+        size_bytes: u64,
+        node_name: &str,
+        encryption_key_id: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<VolumeRecord> {
+        let node_id: i64 = self
+            .conn
+            .query_row(
+                "SELECT id FROM nodes WHERE name = ?1",
+                params![node_name],
+                |row| row.get(0),
+            )
+            .with_context(|| format!("ノードが台帳にありません: {}", node_name))?;
         let now = now_rfc3339();
         self.conn.execute(
-            "INSERT INTO volumes (name, encryption_key_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?3)",
-            params![name, encryption_key_id, now],
+            "INSERT INTO volumes
+               (name, size_bytes, primary_node_id, encryption_key_id, state, path,
+                created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'creating', ?5, ?6, ?6)",
+            params![name, size_bytes as i64, node_id, encryption_key_id, path, now],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let id = self.conn.last_insert_rowid();
+        match self.get_volume(id)? {
+            Some(record) => Ok(record),
+            None => Err(anyhow::anyhow!("作成したボリュームが読み戻せません: id={}", id)),
+        }
     }
 
-    /// ボリュームの鍵識別子を返す（単体テストと将来の鍵参照用）。
+    /// ボリュームを 1 件引く。無ければ `None`。
+    pub fn get_volume(&self, id: i64) -> Result<Option<VolumeRecord>> {
+        let mut volumes = self.query_volumes(Some(id))?;
+        Ok(volumes.pop())
+    }
+
+    /// ボリュームを名前で 1 件引く。無ければ `None`。
+    pub fn get_volume_by_name(&self, name: &str) -> Result<Option<VolumeRecord>> {
+        let record = {
+            let mut stmt = self.conn.prepare(
+                "SELECT v.id, v.name, v.size_bytes, pn.name, rn.name,
+                        v.encryption_key_id, v.state, v.entity_state, v.usage_bytes,
+                        v.path, v.created_at, v.updated_at
+                 FROM volumes v
+                 LEFT JOIN nodes pn ON pn.id = v.primary_node_id
+                 LEFT JOIN nodes rn ON rn.id = v.replica_node_id
+                 WHERE v.name = ?1",
+            )?;
+            let mut rows = stmt.query_map(params![name], |row| volume_from_row(row))?;
+            match rows.next() {
+                Some(row) => Some(row?),
+                None => None,
+            }
+        };
+        match record {
+            Some(mut record) => {
+                record.used_by = self.volume_used_by(&record.name)?;
+                Ok(Some(record))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// ボリュームの一覧を返す（使用者つき）。
+    pub fn list_volumes(&self) -> Result<Vec<VolumeRecord>> {
+        self.query_volumes(None)
+    }
+
+    /// ボリューム一覧の共通クエリ。`only_id` があればその 1 件だけ。
+    fn query_volumes(&self, only_id: Option<i64>) -> Result<Vec<VolumeRecord>> {
+        let sql = "SELECT v.id, v.name, v.size_bytes, pn.name, rn.name,
+                    v.encryption_key_id, v.state, v.entity_state, v.usage_bytes,
+                    v.path, v.created_at, v.updated_at
+             FROM volumes v
+             LEFT JOIN nodes pn ON pn.id = v.primary_node_id
+             LEFT JOIN nodes rn ON rn.id = v.replica_node_id";
+        let mut stmt = match only_id {
+            Some(_) => self.conn.prepare(&format!("{} WHERE v.id = ?1 ORDER BY v.name", sql))?,
+            None => self.conn.prepare(&format!("{} ORDER BY v.name", sql))?,
+        };
+        let mut volumes = Vec::new();
+        match only_id {
+            Some(id) => {
+                let rows = stmt.query_map(params![id], |row| volume_from_row(row))?;
+                for row in rows {
+                    volumes.push(row?);
+                }
+            }
+            None => {
+                let rows = stmt.query_map([], |row| volume_from_row(row))?;
+                for row in rows {
+                    volumes.push(row?);
+                }
+            }
+        }
+        drop(stmt);
+        for volume in &mut volumes {
+            volume.used_by = self.volume_used_by(&volume.name)?;
+        }
+        Ok(volumes)
+    }
+
+    /// そのボリュームを使っている配置を `<ノード名>/<コンテナ名>` で返す。
+    ///
+    /// 配置定義（placements の spec_json）の中で `cluster:<名前>` を
+    /// マウント元にしているものを拾う。定義が正なので、報告ではなく
+    /// 台帳の配置から導出する。
+    fn volume_used_by(&self, volume_name: &str) -> Result<Vec<String>> {
+        let placements = self.list_placements()?;
+        let mut used_by = Vec::new();
+        for placement in placements {
+            let uses = placement.spec.volumes.iter().any(|mount| {
+                cluster_volume_name(&mount.source) == Some(volume_name)
+            });
+            if uses {
+                used_by.push(format!("{}/{}", placement.node_name, placement.spec.name));
+            }
+        }
+        Ok(used_by)
+    }
+
+    /// ボリュームのマウントパスを記録する（エージェントの応答で分かった分）。
+    ///
+    /// 報告でも同じ値が写るが、配置のマウント解決では即時性が要るため、
+    /// 操作の応答を受けたらその場で記録する経路も用意する。
+    pub fn set_volume_path(&mut self, id: i64, path: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE volumes SET path = ?1, updated_at = ?2 WHERE id = ?3",
+            params![path, now_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    /// ボリュームの台帳上の状態を更新する。
+    pub fn set_volume_state(&mut self, id: i64, state: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE volumes SET state = ?1, updated_at = ?2 WHERE id = ?3",
+            params![state, now_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    /// ボリュームの定義を消す（実体の削除が済んだあとに呼ぶ）。
+    pub fn delete_volume(&mut self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM volumes WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// そのノードに既に割り当てられたボリューム容量の合計（バイト）。
+    ///
+    /// 配置決定の材料にする（ノードの空き容量から、この予約分を引いて考える）。
+    pub fn reserved_bytes_on_node(&self, node_name: &str) -> Result<u64> {
+        let total: Option<i64> = self.conn.query_row(
+            "SELECT COALESCE(SUM(v.size_bytes), 0) FROM volumes v
+             JOIN nodes n ON n.id = v.primary_node_id WHERE n.name = ?1",
+            params![node_name],
+            |row| row.get(0),
+        )?;
+        Ok(total.unwrap_or(0) as u64)
+    }
+
+    /// ボリュームの鍵識別子を返す（鍵参照用。鍵そのものは台帳に無い）。
     pub fn volume_encryption_key_id(&self, volume_id: i64) -> Result<Option<String>> {
         let value = self.conn.query_row(
             "SELECT encryption_key_id FROM volumes WHERE id = ?1",
@@ -401,6 +586,27 @@ fn placement_from_row(row: &rusqlite::Row) -> rusqlite::Result<PlacementRecord> 
         desired_state: row.get(3)?,
         created_at: row.get(4)?,
         updated_at: row.get(5)?,
+    })
+}
+
+/// volumes 行（nodes と JOIN した SELECT 順）を `VolumeRecord` へ変換する。
+///
+/// `used_by` は配置から別途導出するため、ここでは空で作る。
+fn volume_from_row(row: &rusqlite::Row) -> rusqlite::Result<VolumeRecord> {
+    Ok(VolumeRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        size_bytes: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+        node_name: row.get(3)?,
+        replica_node_name: row.get(4)?,
+        encryption_key_id: row.get(5)?,
+        state: row.get(6)?,
+        entity_state: row.get(7)?,
+        usage_bytes: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+        path: row.get(9)?,
+        used_by: Vec::new(),
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
     })
 }
 
@@ -505,10 +711,21 @@ CREATE TABLE placements (
 );
 ";
 
+/// スキーマ v3 の差分（フェーズ3：ストレージプールの土台）。
+///
+/// - volumes.path：ノード上のマウントパス（エージェントが決め、報告で写す）。
+/// - volumes.usage_bytes：実体の使用量（報告の写し。閉じている間は古い値か NULL）。
+/// - volumes.entity_state：実体の状態（open / closed / unknown。報告の写し）。
+const SCHEMA_V3: &str = "
+ALTER TABLE volumes ADD COLUMN path TEXT;
+ALTER TABLE volumes ADD COLUMN usage_bytes INTEGER;
+ALTER TABLE volumes ADD COLUMN entity_state TEXT NOT NULL DEFAULT 'unknown';
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use liru_cluster_common::types::ContainerInfo;
+    use liru_cluster_common::types::{ContainerInfo, VolumeInfo};
 
     /// テスト用のノード報告を組み立てる。
     fn sample_report() -> NodeReport {
@@ -527,6 +744,7 @@ mod tests {
                 state: "running".to_string(),
             }],
             agent_port: 47610,
+            volumes: vec![],
         }
     }
 
@@ -660,17 +878,105 @@ mod tests {
         Ok(())
     }
 
-    /// ボリュームの鍵識別子が往復すること（鍵そのものは持たない設計の確認）。
+    /// ボリュームの作成→読み戻し→状態更新→削除と、鍵識別子の往復を確かめる。
     #[test]
-    fn volume_encryption_key_id_roundtrip() -> Result<()> {
+    fn volume_record_roundtrip() -> Result<()> {
         let mut ledger = Ledger::open_in_memory()?;
-        let id = ledger.create_volume("vol-a", Some("key-2026-001"))?;
+        ledger.upsert_node_report(&sample_report())?;
+        let created = ledger.create_volume_record(
+            "vol-a",
+            64 * 1024 * 1024,
+            "node-a",
+            Some("volkey-001"),
+            Some("/var/lib/volumes/vol-a"),
+        )?;
+        assert_eq!(created.name, "vol-a");
+        assert_eq!(created.size_bytes, Some(64 * 1024 * 1024));
+        assert_eq!(created.node_name.as_deref(), Some("node-a"));
+        assert_eq!(created.state, "creating");
         assert_eq!(
-            ledger.volume_encryption_key_id(id)?.as_deref(),
-            Some("key-2026-001")
+            ledger.volume_encryption_key_id(created.id)?.as_deref(),
+            Some("volkey-001")
         );
-        let id2 = ledger.create_volume("vol-b", None)?;
-        assert_eq!(ledger.volume_encryption_key_id(id2)?, None);
+        assert_eq!(
+            ledger.get_volume_by_name("vol-a")?.map(|v| v.id),
+            Some(created.id)
+        );
+        assert_eq!(ledger.reserved_bytes_on_node("node-a")?, 64 * 1024 * 1024);
+        assert_eq!(ledger.reserved_bytes_on_node("node-b")?, 0);
+
+        ledger.set_volume_state(created.id, "active")?;
+        assert_eq!(ledger.get_volume(created.id)?.unwrap().state, "active");
+
+        ledger.delete_volume(created.id)?;
+        assert!(ledger.get_volume(created.id)?.is_none());
+        assert!(ledger.list_volumes()?.is_empty());
+        Ok(())
+    }
+
+    /// 台帳に無いノードへのボリューム作成はエラーになることを確かめる。
+    #[test]
+    fn volume_requires_known_node() -> Result<()> {
+        let mut ledger = Ledger::open_in_memory()?;
+        assert!(ledger
+            .create_volume_record("vol-a", 1024, "no-such-node", None, None)
+            .is_err());
+        Ok(())
+    }
+
+    /// ノード報告のボリューム実体情報が、台帳の定義へ写ることを確かめる。
+    #[test]
+    fn volume_report_updates_entity() -> Result<()> {
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        let created = ledger.create_volume_record(
+            "vol-a",
+            64 * 1024 * 1024,
+            "node-a",
+            None,
+            None,
+        )?;
+        let mut report = sample_report();
+        report.volumes = vec![VolumeInfo {
+            name: "vol-a".to_string(),
+            size_bytes: 64 * 1024 * 1024,
+            usage_bytes: Some(1024),
+            entity_state: "open".to_string(),
+            path: "/var/lib/volumes/vol-a".to_string(),
+            temp_mount: None,
+        }];
+        ledger.upsert_node_report(&report)?;
+        let volume = ledger.get_volume(created.id)?.unwrap();
+        assert_eq!(volume.entity_state, "open");
+        assert_eq!(volume.usage_bytes, Some(1024));
+        assert_eq!(volume.path.as_deref(), Some("/var/lib/volumes/vol-a"));
+        Ok(())
+    }
+
+    /// 配置定義の `cluster:` 参照から、ボリュームの使用者が導出されることを確かめる。
+    #[test]
+    fn volume_used_by_from_placements() -> Result<()> {
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        ledger.create_volume_record("vol-a", 1024, "node-a", None, None)?;
+        let spec = ContainerSpec {
+            name: "app".to_string(),
+            image: "busybox:latest".to_string(),
+            command: None,
+            env: vec![],
+            ports: vec![],
+            volumes: vec![liru_cluster_common::types::VolumeMount {
+                source: "cluster:vol-a".to_string(),
+                target: "/data".to_string(),
+                read_only: false,
+            }],
+            restart_policy: None,
+            memory_bytes: None,
+            nano_cpus: None,
+        };
+        ledger.create_placement("node-a", &spec)?;
+        let volume = ledger.get_volume_by_name("vol-a")?.unwrap();
+        assert_eq!(volume.used_by, vec!["node-a/app".to_string()]);
         Ok(())
     }
 }
