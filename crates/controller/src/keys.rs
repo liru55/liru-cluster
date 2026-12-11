@@ -55,6 +55,77 @@ fn key_store_path(config: &ControllerConfig) -> PathBuf {
     config.state_dir.join("volume-keys.json")
 }
 
+/// バックアップ鍵ファイルのパス（状態ディレクトリ内、0600）。
+///
+/// 中身は「マスター鍵でラップ済みのバックアップ鍵」（JSON）。
+/// バックアップ鍵はフェーズ4の退避データ全体を暗号化する鍵で、
+/// ボリューム鍵と同じ約束（平文はメモリ内だけ、台帳に書かない）で扱う。
+fn backup_key_path(config: &ControllerConfig) -> PathBuf {
+    config.state_dir.join("backup-key.json")
+}
+
+/// バックアップ鍵ファイルの形。
+#[derive(Debug, Serialize, Deserialize)]
+struct BackupKeyFile {
+    /// ラップ済みバックアップ鍵（Base64。先頭 24 バイトがノンス）。
+    wrapped_b64: String,
+}
+
+/// 任意の鍵でバイト列をラップする（ノンス || 暗号文 を Base64 で返す）。
+fn wrap_with(key: &[u8], data: &[u8]) -> Result<String> {
+    let cipher = XChaCha20Poly1305::new_from_slice(key)
+        .map_err(|_| anyhow::anyhow!("ラップ用鍵の長さが不正です"))?;
+    let nonce_bytes = random_bytes(NONCE_BYTES)?;
+    let nonce = XNonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(nonce, data)
+        .map_err(|_| anyhow::anyhow!("ラップに失敗しました"))?;
+    let mut blob = nonce_bytes;
+    blob.extend_from_slice(&ciphertext);
+    Ok(base64::engine::general_purpose::STANDARD.encode(blob))
+}
+
+/// [`wrap_with`] でラップした値を開封する。
+fn unwrap_with(key: &[u8], wrapped_b64: &str) -> Result<Vec<u8>> {
+    let blob = base64::engine::general_purpose::STANDARD
+        .decode(wrapped_b64)
+        .context("ラップ済み値の形式が不正です")?;
+    if blob.len() <= NONCE_BYTES {
+        anyhow::bail!("ラップ済み値が短すぎます");
+    }
+    let (nonce_bytes, ciphertext) = blob.split_at(NONCE_BYTES);
+    let cipher = XChaCha20Poly1305::new_from_slice(key)
+        .map_err(|_| anyhow::anyhow!("開封用鍵の長さが不正です"))?;
+    cipher
+        .decrypt(XNonce::from_slice(nonce_bytes), ciphertext)
+        .map_err(|_| anyhow::anyhow!("開封に失敗しました（改ざんか鍵違い）"))
+}
+
+/// バックアップ鍵を用意し、（平文, ラップ済み表現）を返す。
+///
+/// ファイルがあれば読み込んで開封し、無ければ生成して 0600 で保存する。
+fn ensure_backup_key(config: &ControllerConfig, master_key: &[u8]) -> Result<(Vec<u8>, String)> {
+    let path = backup_key_path(config);
+    if path.exists() {
+        let text = std::fs::read_to_string(&path).context("バックアップ鍵を読めません")?;
+        let file: BackupKeyFile =
+            serde_json::from_str(&text).context("バックアップ鍵の形式が不正です")?;
+        let key = unwrap_with(master_key, &file.wrapped_b64)?;
+        if key.len() != DATA_KEY_BYTES {
+            anyhow::bail!("バックアップ鍵の長さが不正です: {} バイト", key.len());
+        }
+        return Ok((key, file.wrapped_b64));
+    }
+    let key = random_bytes(DATA_KEY_BYTES)?;
+    let wrapped_b64 = wrap_with(master_key, &key)?;
+    let text = serde_json::to_string_pretty(&BackupKeyFile {
+        wrapped_b64: wrapped_b64.clone(),
+    })
+    .context("バックアップ鍵の JSON 化に失敗しました")?;
+    write_secret(&path, &text)?;
+    Ok((key, wrapped_b64))
+}
+
 /// マスター鍵を用意し、そのバイト列を返す。
 ///
 /// 無ければ生成して 0600 で保存する。あれば読み込む。
@@ -102,11 +173,15 @@ pub struct KeyStore {
     entries: BTreeMap<String, KeyEntry>,
     /// 保存先パス。
     path: PathBuf,
+    /// バックアップ鍵（メモリ内のみ。フェーズ4）。
+    backup_key: Vec<u8>,
+    /// バックアップ鍵のラップ済み表現（鍵束の配送に使う）。
+    backup_key_wrapped: String,
 }
 
 impl KeyStore {
     /// 鍵ストアを開く。ファイルが無ければ空として扱う
-    /// （マスター鍵はこの時点で用意される）。
+    /// （マスター鍵とバックアップ鍵はこの時点で用意される）。
     pub fn open(config: &ControllerConfig) -> Result<Self> {
         let master_key = ensure_master_key(config)?;
         let path = key_store_path(config);
@@ -118,10 +193,13 @@ impl KeyStore {
         } else {
             BTreeMap::new()
         };
+        let (backup_key, backup_key_wrapped) = ensure_backup_key(config, &master_key)?;
         Ok(KeyStore {
             master_key,
             entries,
             path,
+            backup_key,
+            backup_key_wrapped,
         })
     }
 
@@ -211,6 +289,47 @@ impl KeyStore {
         self.entries.keys().cloned().collect()
     }
 
+    /// バックアップ鍵（平文）を取り出す。メモリ内だけに留めること。
+    pub fn backup_key(&self) -> &[u8] {
+        &self.backup_key
+    }
+
+    /// マスター鍵を Base64 で取り出す（復旧用の書き出しだけに使う）。
+    pub fn master_key_b64(&self) -> String {
+        base64::engine::general_purpose::STANDARD.encode(&self.master_key)
+    }
+
+    /// ラップ済みエントリをそのまま取り込む（バックアップからのリストア用）。
+    ///
+    /// 開封できることを確認してから登録する。同じ識別子で違う値が
+    /// 既にある場合は、鍵の取り違えとしてエラーにする。
+    pub fn import_entry(
+        &mut self,
+        key_id: &str,
+        volume_name: &str,
+        wrapped_b64: &str,
+    ) -> Result<()> {
+        // 開封できること＝このマスター鍵で作られたエントリであること。
+        self.unwrap(wrapped_b64)?;
+        if let Some(existing) = self.entries.get(key_id) {
+            if existing.wrapped_b64 != wrapped_b64 {
+                anyhow::bail!(
+                    "鍵識別子 {} は別の値で既に登録されています",
+                    key_id
+                );
+            }
+            return Ok(());
+        }
+        self.entries.insert(
+            key_id.to_string(),
+            KeyEntry {
+                volume: volume_name.to_string(),
+                wrapped_b64: wrapped_b64.to_string(),
+            },
+        );
+        self.save()
+    }
+
     /// スレーブ配送用の鍵束を組み立てる。
     ///
     /// 中身はマスター鍵そのものと、鍵ストアファイルの現在の写し。
@@ -225,6 +344,7 @@ impl KeyStore {
         Ok(KeyStoreBundle {
             master_key_b64: base64::engine::general_purpose::STANDARD.encode(&self.master_key),
             key_store_text,
+            backup_key_wrapped_b64: Some(self.backup_key_wrapped.clone()),
         })
     }
 }
@@ -244,6 +364,18 @@ fn validate_bundle(bundle: &KeyStoreBundle) -> Result<()> {
         let _: KeyStoreFile =
             serde_json::from_str(text).context("配送された鍵ストアの形式が不正です")?;
     }
+    if let Some(wrapped) = &bundle.backup_key_wrapped_b64 {
+        let blob = base64::engine::general_purpose::STANDARD
+            .decode(wrapped)
+            .context("配送されたバックアップ鍵の形式が不正です")?;
+        // ノンス 24 + 暗号文（鍵 32 + タグ 16）で 72 バイトになるはず。
+        if blob.len() != NONCE_BYTES + DATA_KEY_BYTES + 16 {
+            anyhow::bail!(
+                "配送されたバックアップ鍵の長さが不正です: {} バイト",
+                blob.len()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -262,6 +394,25 @@ pub fn write_keystore_bundle(config: &ControllerConfig, bundle: &KeyStoreBundle)
             let path = key_store_path(config);
             if path.exists() {
                 std::fs::remove_file(&path).context("旧い鍵ストアを消せません")?;
+            }
+        }
+    }
+    // バックアップ鍵もマスター側の状態に揃える（フェーズ4）。
+    // 鍵束に含まれない（旧版マスターからの配送）場合は、既存ファイルも
+    // 消して「バックアップ鍵なし」の状態を正とする（次回 open で再生成
+    // されるが、その鍵では旧世代は読めなくなるため、版を揃えた配備が前提）。
+    match &bundle.backup_key_wrapped_b64 {
+        Some(wrapped) => {
+            let text = serde_json::to_string_pretty(&BackupKeyFile {
+                wrapped_b64: wrapped.clone(),
+            })
+            .context("バックアップ鍵の JSON 化に失敗しました")?;
+            write_secret(&backup_key_path(config), &text)?;
+        }
+        None => {
+            let path = backup_key_path(config);
+            if path.exists() {
+                std::fs::remove_file(&path).context("旧いバックアップ鍵を消せません")?;
             }
         }
     }
@@ -287,6 +438,7 @@ mod tests {
             replication_interval_secs: 30,
             wal_threshold_bytes: 4 * 1024 * 1024,
             cloudflare: None,
+            backup: None,
         };
         (dir, config)
     }
@@ -365,6 +517,7 @@ mod tests {
         let bad = KeyStoreBundle {
             master_key_b64: "aGk=".to_string(),
             key_store_text: None,
+            backup_key_wrapped_b64: None,
         };
         assert!(write_keystore_bundle(&config2, &bad).is_err());
         Ok(())

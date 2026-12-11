@@ -293,6 +293,164 @@ impl ShardManager {
         save_registry(&self.config, &registry)
     }
 
+    /// バックアップ用に実体一式を tar へ固める（フェーズ4）。
+    ///
+    /// 退避単位は「チャンク置き場＋暗号化マニフェスト」の組。
+    /// 開いているボリュームは整合性のため固められない。
+    pub fn backup_prepare(&self, name: &str) -> Result<BackupEntityInfo> {
+        if self.runtimes.lock().unwrap().contains_key(name) {
+            return Err(anyhow!(
+                "開いているシャードボリュームはバックアップできません（先に閉じてください）"
+            ));
+        }
+        if self.entry(name).is_none() {
+            return Err(anyhow!("シャードボリュームが登録されていません: {}", name));
+        }
+        let manifest_path = self.config.shard_manifest_path(name);
+        if !manifest_path.exists() {
+            return Err(anyhow!(
+                "シャードボリューム {} のマニフェストがありません",
+                name
+            ));
+        }
+        std::fs::create_dir_all(self.config.backup_work_dir())
+            .context("バックアップ作業ディレクトリの作成に失敗")?;
+        let archive = self.config.shard_backup_archive_path(name);
+        if archive.exists() {
+            std::fs::remove_file(&archive).context("古い退避 tar の削除に失敗")?;
+        }
+        // tar の基点は volumes_dir（実体の置き場はその配下の .shards / .shardmeta）。
+        let status = std::process::Command::new("tar")
+            .arg("-cf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(self.config.volumes_dir())
+            .arg(format!(".shards/{}", name))
+            .arg(format!(".shardmeta/{}.enc", name))
+            .status()
+            .context("tar の起動に失敗しました")?;
+        if !status.success() {
+            return Err(anyhow!("tar による退避の固めに失敗しました"));
+        }
+        let meta = std::fs::metadata(&archive).context("退避 tar の情報を取得できません")?;
+        Ok(BackupEntityInfo {
+            size_bytes: meta.len(),
+        })
+    }
+
+    /// 退避 tar の一部を読む。
+    pub fn backup_read(&self, name: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let archive = self.config.shard_backup_archive_path(name);
+        let mut file = std::fs::File::open(&archive).context("退避 tar を開けません")?;
+        file.seek(SeekFrom::Start(offset))
+            .context("退避 tar のシークに失敗しました")?;
+        let mut buffer = vec![0u8; len as usize];
+        file.read_exact(&mut buffer)
+            .context("退避 tar の読み取りに失敗しました")?;
+        Ok(buffer)
+    }
+
+    /// 退避 tar を片付ける。
+    pub fn backup_cleanup(&self, name: &str) -> Result<()> {
+        let archive = self.config.shard_backup_archive_path(name);
+        if archive.exists() {
+            std::fs::remove_file(&archive).context("退避 tar の削除に失敗")?;
+        }
+        Ok(())
+    }
+
+    /// リストア先として登録する（鍵は受け取らない。実体は commit で入る）。
+    pub fn backup_register(&self, name: &str, req: &ShardBackupRegisterRequest) -> Result<()> {
+        self.register(RegistryEntry {
+            name: name.to_string(),
+            role: req.role.clone(),
+            size_bytes: req.size_bytes,
+            peer: req.peer.clone(),
+        })?;
+        // 実体の置き場だけ先に用意する（create_replica と同じ形）。
+        let dir = self.config.shard_store_dir(name);
+        std::fs::create_dir_all(&dir).context("シャード置き場の作成に失敗")?;
+        Ok(())
+    }
+
+    /// リストア用に、受け側の一時 tar へ書き込む。
+    pub fn backup_write(&self, name: &str, offset: u64, bytes: &[u8]) -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        if self.runtimes.lock().unwrap().contains_key(name) {
+            return Err(anyhow!(
+                "開いているシャードボリュームへはリストアできません（先に閉じてください）"
+            ));
+        }
+        std::fs::create_dir_all(self.config.backup_work_dir())
+            .context("バックアップ作業ディレクトリの作成に失敗")?;
+        let path = self.config.shard_backup_incoming_path(name);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .context("リストア用一時 tar を開けません")?;
+        file.seek(SeekFrom::Start(offset))
+            .context("一時 tar のシークに失敗しました")?;
+        file.write_all(bytes)
+            .context("一時 tar への書き込みに失敗しました")?;
+        Ok(())
+    }
+
+    /// リストアを確定する：一時 tar の照合をしてから実体へ展開する。
+    ///
+    /// 既存の実体は展開前に消す（古いチャンクが残らないように）。
+    pub fn backup_commit(&self, name: &str, req: &BackupCommitRequest) -> Result<()> {
+        if self.runtimes.lock().unwrap().contains_key(name) {
+            return Err(anyhow!(
+                "開いているシャードボリュームへはリストアできません（先に閉じてください）"
+            ));
+        }
+        if self.entry(name).is_none() {
+            return Err(anyhow!(
+                "リストア先が登録されていません（先に backup-register が必要です）: {}",
+                name
+            ));
+        }
+        let incoming = self.config.shard_backup_incoming_path(name);
+        let meta = std::fs::metadata(&incoming).context("リストア用一時 tar がありません")?;
+        if meta.len() != req.size_bytes {
+            return Err(anyhow!(
+                "一時 tar の大きさが合いません（期待 {} バイト、実際 {} バイト）",
+                req.size_bytes,
+                meta.len()
+            ));
+        }
+        let digest = crate::volume::sha256_file(&incoming)?;
+        if digest != req.sha256_hex {
+            return Err(anyhow!("一時 tar のハッシュが一致しません"));
+        }
+        shardstore::remove_store(&self.config, name)?;
+        // 展開先も volumes_dir（prepare と対になる基点）。
+        let status = std::process::Command::new("tar")
+            .arg("-xf")
+            .arg(&incoming)
+            .arg("-C")
+            .arg(self.config.volumes_dir())
+            .status()
+            .context("tar の起動に失敗しました")?;
+        if !status.success() {
+            return Err(anyhow!("tar によるリストアの展開に失敗しました"));
+        }
+        std::fs::remove_file(&incoming).context("一時 tar の削除に失敗")?;
+        Ok(())
+    }
+
+    /// リストアを中止する：一時 tar を消す（実体には触らない）。
+    pub fn backup_abort(&self, name: &str) -> Result<()> {
+        let path = self.config.shard_backup_incoming_path(name);
+        if path.exists() {
+            std::fs::remove_file(&path).context("一時 tar の削除に失敗")?;
+        }
+        Ok(())
+    }
+
     /// 登録済みシャードボリューム全部の `VolumeInfo`（報告用）。
     pub fn volume_infos(&self) -> Vec<VolumeInfo> {
         let names: Vec<String> = self
@@ -692,6 +850,25 @@ impl ShardManager {
                 },
                 Err(_) => error_response(400, "リクエストボディが不正です"),
             },
+            ("GET", other) => {
+                let mut parts = other.splitn(2, '/');
+                let name = parts.next().unwrap_or("");
+                let action = parts.next().unwrap_or("");
+                if !valid_volume_name(name) {
+                    return error_response(400, "ボリューム名が不正です");
+                }
+                match action {
+                    "backup-read" => {
+                        let offset = query_u64(&req.query, "offset").unwrap_or(0);
+                        let len = query_u64(&req.query, "len").unwrap_or(0);
+                        match self.backup_read(name, offset, len) {
+                            Ok(bytes) => Response { status: 200, body: bytes },
+                            Err(e) => error_response(500, &format!("{e:#}")),
+                        }
+                    }
+                    _ => error_response(404, "シャード操作がありません"),
+                }
+            }
             ("POST", other) => {
                 let mut parts = other.splitn(2, '/');
                 let name = parts.next().unwrap_or("");
@@ -715,12 +892,62 @@ impl ShardManager {
                         Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
                         Err(e) => error_response(500, &format!("{e:#}")),
                     },
+                    "backup-prepare" => match self.backup_prepare(name) {
+                        Ok(info) => Response::json(200, &info),
+                        Err(e) => error_response(500, &format!("{e:#}")),
+                    },
+                    "backup-cleanup" => match self.backup_cleanup(name) {
+                        Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+                        Err(e) => error_response(500, &format!("{e:#}")),
+                    },
+                    "backup-register" => match serde_json::from_slice::<
+                        ShardBackupRegisterRequest,
+                    >(&req.body)
+                    {
+                        Ok(register_req) => match self.backup_register(name, &register_req) {
+                            Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+                            Err(e) => error_response(500, &format!("{e:#}")),
+                        },
+                        Err(_) => error_response(400, "リクエストボディが不正です"),
+                    },
+                    "backup-write" => {
+                        let offset = query_u64(&req.query, "offset").unwrap_or(0);
+                        match self.backup_write(name, offset, &req.body) {
+                            Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+                            Err(e) => error_response(500, &format!("{e:#}")),
+                        }
+                    }
+                    "backup-commit" => match serde_json::from_slice::<BackupCommitRequest>(
+                        &req.body,
+                    ) {
+                        Ok(commit_req) => match self.backup_commit(name, &commit_req) {
+                            Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+                            Err(e) => error_response(500, &format!("{e:#}")),
+                        },
+                        Err(_) => error_response(400, "リクエストボディが不正です"),
+                    },
+                    "backup-abort" => match self.backup_abort(name) {
+                        Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+                        Err(e) => error_response(500, &format!("{e:#}")),
+                    },
                     _ => error_response(404, "シャード操作がありません"),
                 }
             }
             _ => error_response(404, "シャード操作がありません"),
         }
     }
+}
+
+/// クエリ文字列から数値パラメータを取り出す。
+fn query_u64(query: &str, key: &str) -> Option<u64> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return v.parse().ok();
+            }
+        }
+    }
+    None
 }
 
 /// 登録簿を読む（無ければ空）。

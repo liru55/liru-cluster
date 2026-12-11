@@ -384,6 +384,21 @@ pub async fn post_json<T: Serialize>(
     request(config, ip, port, server_name, "POST", path, &body).await
 }
 
+/// バイト列をそのまま POST して応答（ステータスとボディ）を返す。
+///
+/// バックアップの実体チャンク転送用（フェーズ4）。JSON 化せず、
+/// ボディは呼び出し側のバイト列そのものになる。
+pub async fn post_bytes(
+    config: Arc<ClientConfig>,
+    ip: IpAddr,
+    port: u16,
+    server_name: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>)> {
+    request(config, ip, port, server_name, "POST", path, body).await
+}
+
 /// GET して応答（ステータスとボディ）を返す。
 pub async fn get(
     config: Arc<ClientConfig>,

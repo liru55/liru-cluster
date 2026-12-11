@@ -1,0 +1,13 @@
+# Liru Cluster バックアップの定期実行（フェーズ4）。
+# 配置先: /etc/systemd/system/liru-cluster-backup.service
+# 稼働中コントローラへ API 経由で実行を依頼するだけの oneshot。
+# バックアップ本体はコントローラのプロセス内で動く（台帳を別プロセスから
+# 直接開かないための形。PHASE3.md / PHASE4.md 参照）。
+[Unit]
+Description=Liru Cluster Backup (trigger one run via controller API)
+After=network-online.target liru-cluster-controller.service tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/liru-cluster-controller backup-run --config /etc/liru-cluster/controller.toml

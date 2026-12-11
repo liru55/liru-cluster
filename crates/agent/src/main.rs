@@ -25,8 +25,8 @@ use liru_cluster_common::config::AgentConfig;
 use liru_cluster_common::http::{self, Request, Response};
 use liru_cluster_common::identity::{identity_matches, CONTROLLER_NAME};
 use liru_cluster_common::types::{
-    valid_container_name, valid_volume_name, ContainerSpec, TunnelConfigOp, VolumeCreateOp,
-    VolumeMountRequest, VolumeOpenOp,
+    valid_container_name, valid_volume_name, BackupCommitRequest, ContainerSpec, TunnelConfigOp,
+    VolumeCreateOp, VolumeMountRequest, VolumeOpenOp,
 };
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use std::net::IpAddr;
@@ -392,6 +392,32 @@ async fn route_volume_op(config: &AgentConfig, request: &Request) -> Response {
     if !valid_volume_name(name) {
         return Response::json(400, &serde_json::json!({"error": "ボリューム名が規則に合いません"}));
     }
+    // バックアップの読み取り系は GET（フェーズ4）。
+    if request.method == "GET" {
+        return match action {
+            "backup-info" => match volume::backup_info(config, name) {
+                Ok(info) => Response::json(200, &info),
+                Err(err) => {
+                    Response::json(500, &serde_json::json!({"error": format!("{:#}", err)}))
+                }
+            },
+            "backup-read" => {
+                let offset = query_value(&request.query, "offset")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let len = query_value(&request.query, "len")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                match volume::backup_read(config, name, offset, len) {
+                    Ok(bytes) => Response { status: 200, body: bytes },
+                    Err(err) => {
+                        Response::json(500, &serde_json::json!({"error": format!("{:#}", err)}))
+                    }
+                }
+            }
+            _ => Response::json(404, &serde_json::json!({"error": "not found"})),
+        };
+    }
     if request.method != "POST" {
         return Response::json(404, &serde_json::json!({"error": "not found"}));
     }
@@ -435,6 +461,35 @@ async fn route_volume_op(config: &AgentConfig, request: &Request) -> Response {
         }
         "unmount" => match volume::unmount_temp(config, name).await {
             Ok(()) => Response::json(200, &serde_json::json!({"ok": true, "unmounted": name})),
+            Err(err) => Response::json(500, &serde_json::json!({"error": format!("{:#}", err)})),
+        },
+        "backup-write" => {
+            let offset = query_value(&request.query, "offset")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            match volume::backup_write(config, name, offset, &request.body) {
+                Ok(()) => Response::json(200, &serde_json::json!({"ok": true})),
+                Err(err) => {
+                    Response::json(500, &serde_json::json!({"error": format!("{:#}", err)}))
+                }
+            }
+        }
+        "backup-commit" => {
+            let req: BackupCommitRequest = match serde_json::from_slice(&request.body) {
+                Ok(req) => req,
+                Err(err) => {
+                    return Response::json(400, &serde_json::json!({"error": err.to_string()}));
+                }
+            };
+            match volume::backup_commit(config, name, &req) {
+                Ok(info) => Response::json(200, &info),
+                Err(err) => {
+                    Response::json(500, &serde_json::json!({"error": format!("{:#}", err)}))
+                }
+            }
+        }
+        "backup-abort" => match volume::backup_abort(config, name) {
+            Ok(()) => Response::json(200, &serde_json::json!({"ok": true})),
             Err(err) => Response::json(500, &serde_json::json!({"error": format!("{:#}", err)})),
         },
         _ => Response::json(404, &serde_json::json!({"error": "not found"})),

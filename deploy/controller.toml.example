@@ -30,3 +30,18 @@ port = 47620
 # account_id = "00000000000000000000000000000000"
 # zone_id = "00000000000000000000000000000000"
 # zone_name = "example.com"
+
+# バックアップ（フェーズ4）。節が無ければ無効。
+# 退避先は S3 互換ストレージ。資格情報は CSV（0600）で渡し、
+# このファイルにはパスだけを書く。退避物は送る前にクライアント側で
+# 暗号化される（鍵はコントローラの鍵ストア側。DESIGN.md 第5節）。
+# [backup]
+# endpoint = "https://s3.eu-central-1.wasabisys.com"
+# region = "eu-central-1"
+# bucket = "example-backup-bucket"
+# prefix = "backups"
+# credentials_file = "/var/lib/liru-cluster-controller/s3-credentials.csv"
+# keep_runs = 7
+# 復旧エンベロープ（コントローラ系を全部失った場合の立て直し用）を使う場合は、
+# パスフレーズを 1 行だけ書いた 0600 のファイルのパスを指定する。
+# recovery_passphrase_file = "/var/lib/liru-cluster-controller/recovery-passphrase"

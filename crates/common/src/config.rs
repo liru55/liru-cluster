@@ -48,6 +48,55 @@ pub struct ControllerConfig {
     /// 通常どおり配置される（トンネル・DNS は触らない）。
     #[serde(default)]
     pub cloudflare: Option<CloudflareConfig>,
+    /// バックアップの設定（フェーズ4、DESIGN.md 第6節）。
+    ///
+    /// 節自体が無ければバックアップ機能は無効で、API は「未設定」を返す。
+    #[serde(default)]
+    pub backup: Option<BackupConfig>,
+}
+
+/// バックアップ（Wasabi への退避）の設定。フェーズ4。
+///
+/// 認証情報そのものは設定ファイルに書かず、CSV ファイルのパスだけを持つ
+/// （レジストリ用スクリプトと同じ CSV 形式：User Name / Access Key /
+/// Secret Key。値は台帳にもログにも出さない）。
+/// 接続先をベンダー固有にしないため、エンドポイントとリージョンは
+/// 設定で差し替えられる形にする（DESIGN.md 第6節の期限の注意）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct BackupConfig {
+    /// S3 エンドポイント（例: `https://s3.eu-central-1.wasabisys.com`）。
+    pub endpoint: String,
+    /// リージョン（例: `eu-central-1`）。署名に使う。
+    pub region: String,
+    /// 退避先バケット名。
+    pub bucket: String,
+    /// バケット内の接頭辞。省略時は `backups`。
+    #[serde(default = "default_backup_prefix")]
+    pub prefix: String,
+    /// 認証情報 CSV のパス（0600 で置く前提）。
+    pub credentials_file: PathBuf,
+    /// 保持するバックアップ世代数。省略時は 7。
+    #[serde(default = "default_backup_keep_runs")]
+    pub keep_runs: usize,
+    /// 復旧エンベロープ用のパスフレーズファイル（任意、0600）。
+    ///
+    /// 指定があり、ファイルが存在する場合だけ、各世代に
+    /// 「マスター鍵とバックアップ鍵をパスフレーズで暗号化した包み」
+    /// （recovery-envelope）を付ける。これがあると、コントローラと
+    /// スレーブの両方を失っても、パスフレーズだけで Wasabi から
+    /// 立て直せる。パスフレーズそのものは運用者が別途保管する。
+    #[serde(default)]
+    pub recovery_passphrase_file: Option<PathBuf>,
+}
+
+/// バックアップ接頭辞の既定値。
+fn default_backup_prefix() -> String {
+    "backups".to_string()
+}
+
+/// 保持世代数の既定値。
+fn default_backup_keep_runs() -> usize {
+    7
 }
 
 /// Cloudflare API 連携の設定。
@@ -291,5 +340,32 @@ impl AgentConfig {
     /// 主ノードが書き、複製ノードは同じ暗号文をそのまま保持する。
     pub fn shard_manifest_path(&self, name: &str) -> PathBuf {
         self.volumes_dir().join(".shardmeta").join(format!("{}.enc", name))
+    }
+
+    /// バックアップ書き戻し中の一時ファイル（フェーズ4）。
+    ///
+    /// LUKS 実体と同じディレクトリに置き、確定時に rename で差し替える
+    /// （同じファイルシステム内なので原子的になる）。
+    pub fn volume_backup_temp_path(&self, name: &str) -> PathBuf {
+        self.volumes_dir()
+            .join(".backing")
+            .join(format!("{}.luks.rstmp", name))
+    }
+
+    /// バックアップ作業用ディレクトリ（フェーズ4、状態ディレクトリ配下）。
+    ///
+    /// シャード実体の退避用 tar と、書き戻し中の一時 tar を置く。
+    pub fn backup_work_dir(&self) -> PathBuf {
+        self.state_dir.join("backup-work")
+    }
+
+    /// シャード実体の退避用 tar アーカイブ（バックアップ読み出し元）。
+    pub fn shard_backup_archive_path(&self, name: &str) -> PathBuf {
+        self.backup_work_dir().join(format!("{}.tar", name))
+    }
+
+    /// シャード実体の書き戻し中の一時 tar アーカイブ。
+    pub fn shard_backup_incoming_path(&self, name: &str) -> PathBuf {
+        self.backup_work_dir().join(format!("{}.tar.rstmp", name))
     }
 }

@@ -674,6 +674,49 @@ pub struct KeyStoreBundle {
     /// 鍵ストアファイルの中身（JSON 文字列）。ファイルがまだ無い場合は `None`。
     #[serde(default)]
     pub key_store_text: Option<String>,
+    /// バックアップ鍵ファイルの中身（マスター鍵でラップ済みの Base64 文字列。
+    /// フェーズ4）。旧版の鍵束には含まれないため、欠けた場合は `None`。
+    #[serde(default)]
+    pub backup_key_wrapped_b64: Option<String>,
+}
+
+/// バックアップ対象の実体情報（エージェント→コントローラ、フェーズ4）。
+///
+/// バックアップ読み出しの材料になる、実体の大きさだけを返す。
+/// 実体が開いているボリュームは整合性のため対象にできず、
+/// エージェント側がエラーにする（コントローラが閉じてから再試行する）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BackupEntityInfo {
+    /// 実体の大きさ（バイト）。local は LUKS 実体ファイル、
+    /// shard は退避用 tar アーカイブの大きさ。
+    pub size_bytes: u64,
+}
+
+/// バックアップ書き戻しの確定指示（コントローラ→エージェント、フェーズ4）。
+///
+/// 退避先へ全チャンクを書き終えたあとに送る。エージェントは一時ファイルの
+/// 大きさと SHA-256 を照合し、一致した場合だけ実体へ差し替える。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BackupCommitRequest {
+    /// 期待する実体の大きさ（バイト）。
+    pub size_bytes: u64,
+    /// 期待する実体全体の SHA-256（16 進文字列）。
+    pub sha256_hex: String,
+}
+
+/// シャードボリュームのバックアップ用登録（コントローラ→エージェント、フェーズ4）。
+///
+/// リストア時に、実体の書き戻し先として登録簿エントリだけを先に用意する。
+/// データ鍵は含まない（open のときに改めてコントローラから渡る）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardBackupRegisterRequest {
+    /// `primary` / `replica`。
+    pub role: String,
+    /// 論理容量の上限（バイト）。
+    pub size_bytes: u64,
+    /// 相手ノード（主なら複製先、複製なら主）。ミラーなしなら `None`。
+    #[serde(default)]
+    pub peer: Option<ShardPeer>,
 }
 
 /// ボリュームのデータ鍵から LUKS のパスフレーズ表現を作る。

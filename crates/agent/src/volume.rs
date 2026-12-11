@@ -20,8 +20,11 @@
 use anyhow::{anyhow, Context, Result};
 use liru_cluster_common::config::AgentConfig;
 use liru_cluster_common::types::{
-    valid_volume_name, TempMountInfo, VolumeCreateOp, VolumeInfo,
+    valid_volume_name, BackupCommitRequest, BackupEntityInfo, TempMountInfo, VolumeCreateOp,
+    VolumeInfo,
 };
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -316,6 +319,131 @@ pub async fn close_volume(config: &AgentConfig, name: &str) -> Result<VolumeInfo
             .context("LUKS を閉じられませんでした")?;
     }
     volume_info(config, name)
+}
+
+/// ボリューム名の検証（バックアップ系の共通入口）。
+fn validate_name(name: &str) -> Result<()> {
+    if !valid_volume_name(name) {
+        return Err(anyhow!("ボリューム名が規則に合いません: {}", name));
+    }
+    Ok(())
+}
+
+/// バックアップ用の実体情報を返す（フェーズ4）。
+///
+/// 開いているボリュームは整合性のため退避できない（閉じてから呼ぶ）。
+pub fn backup_info(config: &AgentConfig, name: &str) -> Result<BackupEntityInfo> {
+    validate_name(name)?;
+    if is_open(name) {
+        anyhow::bail!("開いているボリュームはバックアップできません（先に閉じてください）");
+    }
+    let meta = std::fs::metadata(config.volume_backing_path(name))
+        .with_context(|| format!("ボリューム {} の実体がありません", name))?;
+    Ok(BackupEntityInfo {
+        size_bytes: meta.len(),
+    })
+}
+
+/// バックアップ用に実体の一部を読む。
+pub fn backup_read(config: &AgentConfig, name: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+    validate_name(name)?;
+    if is_open(name) {
+        anyhow::bail!("開いているボリュームはバックアップできません（先に閉じてください）");
+    }
+    let mut file = File::open(config.volume_backing_path(name))
+        .with_context(|| format!("ボリューム {} の実体を開けません", name))?;
+    file.seek(SeekFrom::Start(offset))
+        .context("実体のシークに失敗しました")?;
+    let mut buffer = vec![0u8; len as usize];
+    file.read_exact(&mut buffer)
+        .context("実体の読み取りに失敗しました")?;
+    Ok(buffer)
+}
+
+/// リストア用に、受け側の一時ファイルへ書き込む。
+///
+/// 一時ファイルは実体と同じディレクトリに置き、確定（commit）で
+/// 名前を付け替える。途中の中身は実体に影響しない。
+pub fn backup_write(config: &AgentConfig, name: &str, offset: u64, bytes: &[u8]) -> Result<()> {
+    validate_name(name)?;
+    if is_open(name) {
+        anyhow::bail!("開いているボリュームへはリストアできません（先に閉じてください）");
+    }
+    let path = config.volume_backup_temp_path(name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).context("実体の置き場を作れません")?;
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .context("リストア用一時ファイルを開けません")?;
+    file.seek(SeekFrom::Start(offset))
+        .context("一時ファイルのシークに失敗しました")?;
+    file.write_all(bytes)
+        .context("一時ファイルへの書き込みに失敗しました")?;
+    Ok(())
+}
+
+/// リストアを確定する：一時ファイルの大きさとハッシュを照合してから
+/// 実体へ付け替える。照合が合わなければ一時ファイルは残し、実体は無事。
+pub fn backup_commit(
+    config: &AgentConfig,
+    name: &str,
+    request: &BackupCommitRequest,
+) -> Result<VolumeInfo> {
+    validate_name(name)?;
+    if is_open(name) {
+        anyhow::bail!("開いているボリュームへはリストアできません（先に閉じてください）");
+    }
+    let temp_path = config.volume_backup_temp_path(name);
+    let meta = std::fs::metadata(&temp_path).context("リストア用一時ファイルがありません")?;
+    if meta.len() != request.size_bytes {
+        anyhow::bail!(
+            "一時ファイルの大きさが合いません（期待 {} バイト、実際 {} バイト）",
+            request.size_bytes,
+            meta.len()
+        );
+    }
+    let digest = sha256_file(&temp_path)?;
+    if digest != request.sha256_hex {
+        anyhow::bail!("一時ファイルのハッシュが一致しません");
+    }
+    let backing_path = config.volume_backing_path(name);
+    if let Some(parent) = backing_path.parent() {
+        std::fs::create_dir_all(parent).context("実体の置き場を作れません")?;
+    }
+    std::fs::rename(&temp_path, &backing_path).context("実体への付け替えに失敗しました")?;
+    volume_info(config, name)
+}
+
+/// リストアを中止する：一時ファイルを消す（実体には触らない）。
+pub fn backup_abort(config: &AgentConfig, name: &str) -> Result<()> {
+    validate_name(name)?;
+    let path = config.volume_backup_temp_path(name);
+    if path.exists() {
+        std::fs::remove_file(&path).context("一時ファイルの削除に失敗しました")?;
+    }
+    Ok(())
+}
+
+/// ファイル全体の SHA-256（16 進文字列）。シャード側からも使う。
+pub fn sha256_file(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = File::open(path).context("ハッシュ用のファイルを開けません")?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .context("ハッシュ用の読み取りに失敗しました")?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// ボリューム実体を削除する。無ければ成功として扱う（冪等化）。

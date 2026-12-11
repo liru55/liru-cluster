@@ -1,0 +1,14 @@
+# Liru Cluster バックアップのタイマー（フェーズ4）。
+# 配置先: /etc/systemd/system/liru-cluster-backup.timer
+# 毎日 03:40（マシンのローカル時刻）に 1 世代のバックアップを取る。
+# 保持はコントローラ側の保持ポリシー（keep_runs、既定 7 世代）が担う。
+[Unit]
+Description=Liru Cluster Backup (daily timer)
+
+[Timer]
+OnCalendar=*-*-* 03:40:00
+Persistent=true
+Unit=liru-cluster-backup.service
+
+[Install]
+WantedBy=timers.target

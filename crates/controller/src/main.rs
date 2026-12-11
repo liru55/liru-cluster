@@ -13,6 +13,8 @@
 //! - `volume-create` / `volumes` / `volume-open` / `volume-close` /
 //!   `volume-remove` / `volume-mount` / `volume-unmount` :
 //!   ボリュームの作成・一覧・開閉・削除と、一時マウント（フェーズ3）。
+//! - `backup-run` / `backups` / `backup-restore` / `backup-fetch` :
+//!   バックアップの実行・状態表示・リストア・コントローラ状態の取り出し（フェーズ4）。
 //!
 //! 使い方: `liru-cluster-controller <コマンド> --config <path> [追加引数]`
 //!
@@ -21,11 +23,13 @@
 //! - 配置まわりの API は、コントローラ自身のクライアント証明書（CN = `liru-controller`）
 //!   を持つ接続からだけ受け付ける。CLI はこの証明書で稼働中コントローラへ接続する。
 
+mod backup;
 mod ca;
 mod cloudflare;
 mod keys;
 mod ledger;
 mod replication;
+mod s3;
 mod volumes;
 
 use anyhow::{Context, Result};
@@ -91,8 +95,12 @@ async fn main() -> Result<()> {
             volume_action(command, &args[1..]).await
         }
         "volume-mount" => volume_mount(&args[1..]).await,
+        "backup-run" => backup_run(&args[1..]).await,
+        "backups" => backups_list(&args[1..]).await,
+        "backup-restore" => backup_restore(&args[1..]).await,
+        "backup-fetch" => backup_fetch(&args[1..]).await,
         _ => {
-            eprintln!("使い方: liru-cluster-controller <serve|issue|nodes|deploy|placements|start|stop|remove|logs|promote|volume-create|volumes|volume-shards|volume-open|volume-close|volume-remove|volume-mount|volume-unmount> --config <path> [引数]");
+            eprintln!("使い方: liru-cluster-controller <serve|issue|nodes|deploy|placements|start|stop|remove|logs|promote|volume-create|volumes|volume-shards|volume-open|volume-close|volume-remove|volume-mount|volume-unmount|backup-run|backups|backup-restore|backup-fetch> --config <path> [引数]");
             std::process::exit(2);
         }
     }
@@ -108,6 +116,9 @@ struct ControllerState {
     client_tls: Arc<rustls::ClientConfig>,
     /// Cloudflare 連携の設定（未設定なら公開同期は警告のみで素通りする）。
     cloudflare: Option<liru_cluster_common::config::CloudflareConfig>,
+    /// バックアップエンジン（フェーズ4）。設定が無い／資格情報を読めない
+    /// 場合は `None` で、バックアップ API は 503 を返す。
+    backup: Option<Arc<backup::BackupEngine>>,
 }
 
 /// `serve`: 設定のモードに応じて、マスターまたはスレーブとして起動する。
@@ -139,15 +150,40 @@ async fn serve_master(config: ControllerConfig) -> Result<()> {
     }
 
     let key_store = keys::KeyStore::open(&config)?;
+    let ledger = Arc::new(Mutex::new(ledger));
+    let keys = Arc::new(Mutex::new(key_store));
+    let client_tls = http::client_config(
+        &config.ca_cert_path(),
+        &config.client_cert_path(),
+        &config.client_key_path(),
+    )?;
+    // バックアップエンジン（フェーズ4）。用意に失敗してもコントローラ
+    // 本体は起動する（バックアップだけが無効になる。理由はログへ出す）。
+    let backup_engine = if config.backup.is_some() {
+        match backup::BackupEngine::new(
+            config.clone(),
+            ledger.clone(),
+            keys.clone(),
+            client_tls.clone(),
+        ) {
+            Ok(engine) => Some(engine),
+            Err(err) => {
+                eprintln!(
+                    "liru-cluster-controller: バックアップを無効化しました: {:#}",
+                    err
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let state = Arc::new(ControllerState {
-        ledger: Arc::new(Mutex::new(ledger)),
-        keys: Arc::new(Mutex::new(key_store)),
+        ledger,
+        keys,
         cloudflare: config.cloudflare.clone(),
-        client_tls: http::client_config(
-            &config.ca_cert_path(),
-            &config.client_cert_path(),
-            &config.client_key_path(),
-        )?,
+        client_tls,
+        backup: backup_engine,
     });
     let tls = http::server_config(
         &config.ca_cert_path(),
@@ -413,6 +449,43 @@ async fn handle_request(state: &ControllerState, request: Request) -> Response {
         }
         _ if request.path.starts_with("/api/volumes") => {
             handle_volumes(state, request).await
+        }
+        _ if request.path.starts_with("/api/backups") => {
+            handle_backups(state, request).await
+        }
+        _ => error_response(404, "not found"),
+    }
+}
+
+/// バックアップまわりの API（フェーズ4）。コントローラ自身の証明書を
+/// 持つ接続だけを受け付ける（鍵ストアの退避を含むため）。
+async fn handle_backups(state: &ControllerState, request: Request) -> Response {
+    if !identity_matches(request.peer_name.as_deref(), CONTROLLER_NAME) {
+        return error_response(403, "バックアップ操作はコントローラからだけ受け付けます");
+    }
+    let Some(engine) = &state.backup else {
+        return error_response(503, "バックアップが設定されていません");
+    };
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/api/backups") => Response::json(200, &engine.status_json()),
+        ("POST", "/api/backups/run") => match engine.trigger_run() {
+            Ok(run_id) => Response::json(202, &serde_json::json!({"run_id": run_id})),
+            Err(err) => error_response(409, &format!("{:#}", err)),
+        },
+        ("POST", "/api/backups/restore") => {
+            let body: serde_json::Value = match serde_json::from_slice(&request.body) {
+                Ok(body) => body,
+                Err(err) => return error_response(400, &err.to_string()),
+            };
+            let run_id = body.get("run_id").and_then(|v| v.as_str()).unwrap_or("");
+            let volume = body.get("volume").and_then(|v| v.as_str()).unwrap_or("");
+            if run_id.is_empty() || volume.is_empty() {
+                return error_response(400, "run_id と volume が必要です");
+            }
+            match engine.trigger_restore(run_id, volume) {
+                Ok(job_id) => Response::json(202, &serde_json::json!({"job_id": job_id})),
+                Err(err) => error_response(409, &format!("{:#}", err)),
+            }
         }
         _ => error_response(404, "not found"),
     }
@@ -1696,6 +1769,85 @@ async fn volumes_list(args: &[String]) -> Result<()> {
             },
         );
     }
+    Ok(())
+}
+
+/// 任意フラグ `--<name> <value>` の値を取り出す（無ければ `None`）。
+fn optional_flag_value(args: &[String], name: &str) -> Option<String> {
+    let pos = args.iter().position(|a| a == name)?;
+    args.get(pos + 1).cloned()
+}
+
+/// `backup-run`: バックアップの実行を稼働中コントローラへ依頼する（フェーズ4）。
+async fn backup_run(args: &[String]) -> Result<()> {
+    let config = ControllerConfig::load(&config_path(args)?)?;
+    let (status, value) = cli_post(&config, "/api/backups/run", &serde_json::json!({})).await?;
+    cli_check(status, &value)?;
+    println!(
+        "バックアップを開始しました: run_id={}",
+        value
+            .get("run_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(不明)")
+    );
+    Ok(())
+}
+
+/// `backups`: バックアップの状態と実行記録を表示する。
+async fn backups_list(args: &[String]) -> Result<()> {
+    let config = ControllerConfig::load(&config_path(args)?)?;
+    let (status, value) = cli_get(&config, "/api/backups").await?;
+    cli_check(status, &value)?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+/// `backup-restore`: 世代からのボリュームリストアを依頼する。
+///
+/// 使い方: `backup-restore --config <path> --run <世代ID> --volume <名前>`
+async fn backup_restore(args: &[String]) -> Result<()> {
+    let config = ControllerConfig::load(&config_path(args)?)?;
+    let run_id = flag_value(args, "--run")?;
+    let volume = flag_value(args, "--volume")?;
+    let body = serde_json::json!({"run_id": run_id, "volume": volume});
+    let (status, value) = cli_post(&config, "/api/backups/restore", &body).await?;
+    cli_check(status, &value)?;
+    println!(
+        "リストアを開始しました: job_id={}",
+        value
+            .get("job_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(不明)")
+    );
+    Ok(())
+}
+
+/// `backup-fetch`: コントローラ状態（台帳・鍵ストア・CA）を 1 世代から
+/// 取り出す（フェーズ4、立て直し用）。稼働中コントローラは介さない。
+///
+/// 使い方: `backup-fetch --config <path> --run <世代ID> --out <出力先>
+///            [--passphrase-file <path> | --state-dir <借り元の状態ディレクトリ>]`
+/// 鍵の入手経路は、復旧エンベロープ（パスフレーズ）か、既存の状態
+/// ディレクトリ（スレーブ等）のどちらかが要る。手順は PHASE4.md。
+async fn backup_fetch(args: &[String]) -> Result<()> {
+    let config = ControllerConfig::load(&config_path(args)?)?;
+    let run_id = flag_value(args, "--run")?;
+    let out_dir = PathBuf::from(flag_value(args, "--out")?);
+    let passphrase_file = optional_flag_value(args, "--passphrase-file").map(PathBuf::from);
+    let source_state_dir = optional_flag_value(args, "--state-dir").map(PathBuf::from);
+    let written = backup::fetch_controller_state(
+        &config,
+        &run_id,
+        &out_dir,
+        passphrase_file.as_deref(),
+        source_state_dir.as_deref(),
+    )
+    .await?;
+    println!(
+        "世代 {} からコントローラ状態を取り出しました: {}",
+        run_id,
+        written.join(", ")
+    );
     Ok(())
 }
 
