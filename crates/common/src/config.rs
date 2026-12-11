@@ -17,11 +17,51 @@ pub struct ControllerConfig {
     /// 待ち受けポート。省略時は 47620。
     #[serde(default = "default_controller_port")]
     pub port: u16,
+    /// 動作モード（`master` / `slave`）。省略時は `master`。
+    ///
+    /// スレーブは台帳の複製を持って読み取りだけを担い、
+    /// 昇格（promote）でマスターになる（PHASE1.md のマスター／スレーブ案）。
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    /// 自ノードの名前。台帳の role 付け（controller-master 等）に使う。省略可。
+    #[serde(default)]
+    pub self_name: Option<String>,
+    /// レプリケーション先スレーブのノード名（マスター用）。省略可。
+    #[serde(default)]
+    pub slave_name: Option<String>,
+    /// レプリケーション先スレーブの IP（マスター用）。
+    /// これが無いマスターはレプリケーションを行わない。
+    #[serde(default)]
+    pub slave_ip: Option<String>,
+    /// レプリケーション先スレーブのポート（マスター用）。省略時はコントローラ既定ポート。
+    #[serde(default)]
+    pub slave_port: Option<u16>,
+    /// レプリケーションの配送間隔（秒）。省略時は 30。
+    #[serde(default = "default_replication_interval")]
+    pub replication_interval_secs: u64,
+    /// WAL がこのバイト数を超えたら、スナップショットで再同期する。省略時は 4MiB。
+    #[serde(default = "default_wal_threshold_bytes")]
+    pub wal_threshold_bytes: u64,
 }
 
 /// コントローラの既定ポート。
 fn default_controller_port() -> u16 {
     47620
+}
+
+/// 動作モードの既定値。
+fn default_mode() -> String {
+    "master".to_string()
+}
+
+/// レプリケーション配送間隔の既定値（秒）。
+fn default_replication_interval() -> u64 {
+    30
+}
+
+/// WAL 再同期しきい値の既定値（バイト）。
+fn default_wal_threshold_bytes() -> u64 {
+    4 * 1024 * 1024
 }
 
 /// エージェントの設定。
@@ -73,6 +113,23 @@ impl ControllerConfig {
     /// 台帳 DB のパス。
     pub fn ledger_path(&self) -> PathBuf {
         self.state_dir.join("ledger.db")
+    }
+
+    /// 台帳 DB の WAL ファイルのパス（SQLite が `ledger.db` の横に作る）。
+    pub fn ledger_wal_path(&self) -> PathBuf {
+        self.state_dir.join("ledger.db-wal")
+    }
+
+    /// スレーブ側のレプリケーション状態ファイルのパス。
+    ///
+    /// 複製の世代と、適用済み WAL の長さを記録する（台帳とは別管理）。
+    pub fn replication_state_path(&self) -> PathBuf {
+        self.state_dir.join("replication-state.json")
+    }
+
+    /// スレーブとして動く設定かどうか。
+    pub fn is_slave(&self) -> bool {
+        self.mode == "slave"
     }
 
     /// CA 証明書（PEM）のパス。

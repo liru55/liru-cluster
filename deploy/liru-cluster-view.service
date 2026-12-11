@@ -1,0 +1,23 @@
+# Liru Cluster クラスタビューの systemd ユニット。
+# 配置先: /etc/systemd/system/liru-cluster-view.service
+# 設定は /etc/liru-cluster/view.toml、状態は /var/lib/liru-cluster-view、
+# 静的アセットは /usr/local/share/liru-cluster-view。
+# 待ち受けは Tailscale インターフェースの IP のみ（外部公開しない）。
+[Unit]
+Description=Liru Cluster View
+After=network-online.target tailscaled.service liru-cluster-controller.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/liru-cluster-view serve --config /etc/liru-cluster/view.toml
+Restart=on-failure
+RestartSec=5
+# 状態ディレクトリだけを書き込み可能にする（アセットは読み取りのみ）。
+ProtectSystem=strict
+ReadWritePaths=/var/lib/liru-cluster-view
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

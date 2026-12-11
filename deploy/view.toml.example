@@ -1,0 +1,14 @@
+# クラスタビュー設定の例。実値は各環境に合わせて /etc/liru-cluster/view.toml へ置く。
+# このファイルの IP は例示であり、実環境の値ではない。
+
+# 鍵・証明書を置く状態ディレクトリ
+state_dir = "/var/lib/liru-cluster-view"
+# フロントエンドの静的アセット（front/dist の中身）を置くディレクトリ
+assets_dir = "/usr/local/share/liru-cluster-view"
+# 待ち受ける IP（Tailscale インターフェースの IP を指定する。外部には開けない）
+bind_ip = "100.64.0.10"
+# 待ち受けポート。省略時は 47630。
+port = 47630
+# データ取得先コントローラの IP とポート
+controller_ip = "100.64.0.10"
+controller_port = 47620

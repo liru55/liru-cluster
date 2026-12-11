@@ -1,0 +1,9 @@
+# ビューのビルド生成物（本体の .gitignore の /target はルート直下だけが対象のため、ここでも指定する）
+/target
+/front/node_modules
+/front/dist
+
+# 実行時状態（証明書・鍵）はリポジトリに入れない
+*.key
+*.crt
+*.csr

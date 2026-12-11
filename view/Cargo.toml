@@ -1,0 +1,28 @@
+# Liru Cluster クラスタビュー（管理画面）のバックエンド。
+#
+# 本体ワークスペースとは分けた単独ワークスペースにする。理由は2つ:
+# - Liru Runtime のクレート（liru-api）へ path 依存するため、本体（公開前提）の
+#   ビルドを、隣接チェックアウトの有無に依存させない。
+# - ビューの配置物（バイナリ＋静的アセット）は、コントローラ／エージェントと
+#   独立に差し替えられるほうが運用に合う。
+[workspace]
+
+[package]
+name = "liru-cluster-view"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Liru Cluster クラスタビュー（ノード／コンテナ一覧の最小画面）"
+
+[dependencies]
+# Liru Runtime のバックエンド API（エンドポイント定義は transport 非依存の Router で書く）。
+liru-api = { path = "../../liru-runtime-repo/crates/liru-api" }
+# コントローラ API への mTLS クライアント（共通部品）を再利用する。
+liru-cluster-common = { path = "../crates/common" }
+tokio = { version = "1", features = ["full"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+anyhow = "1"

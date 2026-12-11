@@ -10,7 +10,9 @@
 
 use anyhow::{Context, Result};
 use liru_cluster_common::timeutil::now_rfc3339;
-use liru_cluster_common::types::{ContainerSpec, NodeRecord, NodeReport, PlacementRecord};
+use liru_cluster_common::types::{
+    ContainerRecord, ContainerSpec, NodeRecord, NodeReport, PlacementRecord,
+};
 use rusqlite::{params, Connection};
 
 /// 台帳スキーマの現行版数。
@@ -24,9 +26,20 @@ pub struct Ledger {
 
 impl Ledger {
     /// 台帳ファイルを開き、必要ならスキーマを作成・更新する。
+    ///
+    /// ジャーナルは WAL モードにし、自動チェックポイントは切る。
+    /// チェックポイントの実行はレプリケーション側が握る
+    /// （未配送の WAL フレームが先に畳まれて消えるのを防ぐため。
+    /// [`crate::replication`] 参照）。メモリ上の台帳では WAL 指定は無視される。
     pub fn open(path: &std::path::Path) -> Result<Self> {
         let conn = Connection::open(path)
             .with_context(|| format!("台帳を開けません: {}", path.display()))?;
+        // journal_mode は行を返す PRAGMA なので query_row で受ける（値は使わない）。
+        let _: String = conn
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .context("WAL モードへの切替に失敗しました")?;
+        conn.pragma_update(None, "wal_autocheckpoint", 0)
+            .context("自動チェックポイントの無効化に失敗しました")?;
         let mut ledger = Ledger { conn };
         ledger.migrate()?;
         Ok(ledger)
@@ -268,6 +281,66 @@ impl Ledger {
     pub fn delete_placement(&mut self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM placements WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// 台帳の全コンテナを、ノード名・イメージ名つきで返す（一覧表示用）。
+    pub fn list_containers(&self) -> Result<Vec<ContainerRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, n.name, c.name,
+                    COALESCE(i.name || ':' || i.tag, ''),
+                    c.state, c.docker_id
+             FROM containers c
+             JOIN nodes n ON n.id = c.node_id
+             LEFT JOIN images i ON i.id = c.image_id
+             ORDER BY n.name, c.name",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ContainerRecord {
+                id: row.get(0)?,
+                node_name: row.get(1)?,
+                name: row.get(2)?,
+                image: row.get(3)?,
+                state: row.get(4)?,
+                docker_id: row.get(5)?,
+            })
+        })?;
+        let mut containers = Vec::new();
+        for row in rows {
+            containers.push(row?);
+        }
+        Ok(containers)
+    }
+
+    /// ノードの役割を設定する（マスター／スレーブの role 付け用）。
+    ///
+    /// ノード行が無い場合は何もしない（報告が来た時点で既定の worker になる。
+    /// role の付け直しは serve 起動時に行う）。
+    pub fn set_node_role(&mut self, name: &str, role: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE nodes SET role = ?1, updated_at = ?2 WHERE name = ?3",
+            params![role, now_rfc3339(), name],
+        )?;
+        Ok(())
+    }
+
+    /// WAL をすべて台帳本体へ畳み、WAL ファイルを空にする。
+    ///
+    /// レプリケーションのスナップショット取得の前提として使う
+    /// （チェックポイント済みの DB ファイルが、その時点の全データになる）。
+    /// 他の接続が書き込み中で畳めない場合はエラーにする。
+    pub fn checkpoint_truncate(&mut self) -> Result<()> {
+        let busy: i64 = self.conn.query_row(
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+            [],
+            |row| row.get(0),
+        )?;
+        if busy != 0 {
+            return Err(anyhow::anyhow!(
+                "WAL チェックポイントが他接続に阻まれました (busy={})",
+                busy
+            ));
+        }
         Ok(())
     }
 
@@ -554,6 +627,36 @@ mod tests {
             nano_cpus: None,
         };
         assert!(ledger.create_placement("no-such-node", &spec).is_err());
+        Ok(())
+    }
+
+    /// コンテナ一覧が、ノード名とイメージ名つきで読み戻せることを確かめる。
+    #[test]
+    fn container_list_roundtrip() -> Result<()> {
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        let containers = ledger.list_containers()?;
+        assert_eq!(containers.len(), 1);
+        let container = &containers[0];
+        assert_eq!(container.node_name, "node-a");
+        assert_eq!(container.name, "web");
+        assert_eq!(container.image, "nginx:1.27");
+        assert_eq!(container.state, "running");
+        assert_eq!(container.docker_id.as_deref(), Some("abc123"));
+        Ok(())
+    }
+
+    /// ノードの役割が設定できること（無いノードは無視されること）を確かめる。
+    #[test]
+    fn set_node_role_roundtrip() -> Result<()> {
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        ledger.set_node_role("node-a", "controller-slave")?;
+        let node = ledger.get_node("node-a")?.expect("ノードがあるはずです");
+        assert_eq!(node.role, "controller-slave");
+        // 無いノードへの設定はエラーにせず、何も起きない。
+        ledger.set_node_role("no-such-node", "controller-master")?;
+        assert_eq!(ledger.list_nodes()?.len(), 1);
         Ok(())
     }
 

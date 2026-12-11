@@ -1,0 +1,173 @@
+/* Liru Cluster クラスタビューの配色。
+   基盤の既定（黒基調＋水色＋ピンク）に寄せる。 */
+:root {
+  --bg: #05060f;
+  --panel: #0a0d1f;
+  --border: #1e2547;
+  --text: #e9edfb;
+  --muted: #8b93b8;
+  --cyan: #22d3ee;
+  --pink: #ff7ad9;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic UI", system-ui, sans-serif;
+}
+
+.app {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 24px 16px 48px;
+}
+
+.header {
+  margin-bottom: 20px;
+}
+
+.title {
+  margin: 0 0 8px;
+  font-size: 28px;
+  letter-spacing: 0.04em;
+  background: linear-gradient(90deg, var(--cyan), var(--pink));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.error {
+  color: var(--pink);
+  font-size: 14px;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px 20px 20px;
+  margin-bottom: 20px;
+}
+
+.panel h2 {
+  margin: 0 0 12px;
+  font-size: 17px;
+  color: var(--cyan);
+}
+
+.table-wrap {
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+th,
+td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  white-space: nowrap;
+}
+
+th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+td.num,
+th.num {
+  text-align: right;
+}
+
+.dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-right: 2px;
+}
+
+.dot-online {
+  background: var(--cyan);
+  box-shadow: 0 0 8px var(--cyan);
+}
+
+.dot-offline {
+  background: var(--pink);
+  box-shadow: 0 0 8px var(--pink);
+}
+
+.badge {
+  display: inline-block;
+  padding: 1px 8px;
+  margin-left: 8px;
+  border-radius: 999px;
+  border: 1px solid var(--muted);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.badge-role {
+  border-color: var(--pink);
+  color: var(--pink);
+  margin-left: 8px;
+}
+
+.badge-running {
+  border-color: var(--cyan);
+  color: var(--cyan);
+  margin-left: 0;
+}
+
+.badge-stopped {
+  margin-left: 0;
+}
+
+.badge-stale {
+  border-color: var(--pink);
+  color: var(--pink);
+  margin-left: 0;
+}
+
+.disk {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.disk-bar {
+  display: inline-block;
+  width: 90px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.disk-fill {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, var(--cyan), var(--pink));
+}
+
+.empty {
+  color: var(--muted);
+  font-size: 14px;
+}

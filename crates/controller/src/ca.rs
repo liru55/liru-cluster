@@ -18,7 +18,7 @@ use time::{Duration, OffsetDateTime};
 use liru_cluster_common::config::ControllerConfig;
 
 /// ファイルを 0600 で書く（鍵素材用）。既存ファイルのパーミッションも付け直す。
-fn write_secret(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_secret(path: &Path, contents: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, contents)
         .with_context(|| format!("ファイルへ書けません: {}", path.display()))?;
@@ -28,7 +28,7 @@ fn write_secret(path: &Path, contents: &str) -> Result<()> {
 }
 
 /// ファイルを通常権限で書く（証明書など公開情報用）。
-fn write_public(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_public(path: &Path, contents: &str) -> Result<()> {
     std::fs::write(path, contents)
         .with_context(|| format!("ファイルへ書けません: {}", path.display()))?;
     Ok(())
@@ -228,6 +228,13 @@ mod tests {
             state_dir: dir.path().to_path_buf(),
             bind_ip: "100.64.0.1".to_string(),
             port: 47620,
+            mode: "master".to_string(),
+            self_name: None,
+            slave_name: None,
+            slave_ip: None,
+            slave_port: None,
+            replication_interval_secs: 30,
+            wal_threshold_bytes: 4 * 1024 * 1024,
         };
         (dir, config)
     }

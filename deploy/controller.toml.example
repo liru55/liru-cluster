@@ -7,3 +7,17 @@ state_dir = "/var/lib/liru-cluster-controller"
 bind_ip = "100.64.0.10"
 # 待ち受けポート
 port = 47620
+
+# 動作モード（"master" / "slave"）。省略時は "master"。
+# スレーブは台帳の複製を持って読み取りだけを担う。昇格は promote サブコマンドで行う。
+# mode = "master"
+# 自ノードの名前。台帳の role 付け（controller-master / controller-slave）に使う。
+# self_name = "node-master"
+# レプリケーション先スレーブ（マスター用）。slave_ip が無ければ配送しない。
+# slave_name = "node-slave"
+# slave_ip = "100.64.0.11"
+# slave_port = 47620
+# レプリケーションの配送間隔（秒）。省略時は 30。
+# replication_interval_secs = 30
+# WAL がこのバイト数を超えたらスナップショットで再同期する。省略時は 4MiB。
+# wal_threshold_bytes = 4194304

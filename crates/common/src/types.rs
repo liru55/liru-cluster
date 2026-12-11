@@ -176,6 +176,66 @@ pub struct PlacementRecord {
     pub updated_at: String,
 }
 
+/// 台帳に記録されたコンテナ 1 件分（一覧表示用）。
+///
+/// ノード名とイメージ名を台帳側で結合済みの形。
+/// `GET /api/containers` とクラスタビューで使う。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ContainerRecord {
+    /// 台帳上の ID。
+    pub id: i64,
+    /// 配置先ノード名。
+    pub node_name: String,
+    /// コンテナ名。
+    pub name: String,
+    /// イメージ名（`name:tag` 形式）。
+    pub image: String,
+    /// 状態（`running` / `exited` など、Docker の表記のまま）。
+    pub state: String,
+    /// ノード上のコンテナ ID。記録が無い場合は `None`。
+    pub docker_id: Option<String>,
+}
+
+/// レプリケーションの WAL 配送 1 件分（マスター→スレーブ）。
+///
+/// `data_b64` は、マスターの WAL ファイルの `offset` から始まる
+/// 未配送フレーム列を Base64 化したもの。スレーブは自分の複製 WAL の
+/// 末尾（＝`offset` と一致する位置）へそのまま追加する。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WalChunk {
+    /// 複製の世代。スナップショットを取り直すたびに増える。
+    pub generation: u64,
+    /// マスター WAL 内の開始オフセット（バイト）。
+    pub offset: u64,
+    /// フレーム列（Base64）。
+    pub data_b64: String,
+}
+
+/// レプリケーションのスナップショット配送（マスター→スレーブ）。
+///
+/// `data_b64` は、チェックポイント済み台帳 DB ファイルそのもの。
+/// スレーブは複製 DB をこれで置き換え、WAL を空に戻す。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SnapshotData {
+    /// 複製の世代。
+    pub generation: u64,
+    /// 台帳 DB ファイル（Base64）。
+    pub data_b64: String,
+}
+
+/// 鍵束の複製（マスター→スレーブ）。
+///
+/// CA 証明書と CA 鍵を、マスター／スレーブ間の mTLS チャネル越しに送る
+/// （PHASE1.md「鍵の置き場」：平文の鍵を台帳・ログに出さない）。
+/// スレーブは受け取った CA から自前のサーバ／クライアント証明書を発行する。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KeyBundle {
+    /// CA 証明書（PEM）。
+    pub ca_cert_pem: String,
+    /// CA 鍵（PEM）。スレーブ側では 0600 で保存する。
+    pub ca_key_pem: String,
+}
+
 /// 配置の作成リクエスト（コントローラ API 用）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CreatePlacementRequest {

@@ -2,12 +2,14 @@
 //!
 //! サブコマンド:
 //! - `serve`      : 台帳と CA を用意し、ノード報告と配置操作を受ける API を待ち受ける。
+//!   設定の `mode = "slave"` の場合は、台帳複製を受けるスレーブとして待ち受ける。
 //! - `issue`      : エージェントから受け取った CSR に署名し、ノード証明書を発行する（TOFU 登録）。
 //! - `nodes`      : 台帳のノード一覧を表示する。
 //! - `deploy`     : 配置定義を台帳へ登録し、対象ノードへ作成・起動を指示する。
 //! - `placements` : 台帳の配置一覧を表示する。
 //! - `start` / `stop` / `remove` : 配置済みコンテナの起動・停止・削除を指示する。
 //! - `logs`       : 配置済みコンテナのログを表示する。
+//! - `promote`    : スレーブをマスターへ昇格させる準備をする（手動切替。サービス停止中に実行）。
 //!
 //! 使い方: `liru-cluster-controller <コマンド> --config <path> [追加引数]`
 //!
@@ -18,13 +20,15 @@
 
 mod ca;
 mod ledger;
+mod replication;
 
 use anyhow::{Context, Result};
 use liru_cluster_common::config::ControllerConfig;
 use liru_cluster_common::http::{self, Request, Response};
 use liru_cluster_common::identity::{identity_matches, CONTROLLER_NAME};
 use liru_cluster_common::types::{
-    valid_container_name, CreatePlacementRequest, NodeRecord, NodeReport, PlacementRecord,
+    valid_container_name, CreatePlacementRequest, KeyBundle, NodeRecord, NodeReport,
+    PlacementRecord, SnapshotData, WalChunk,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -68,8 +72,9 @@ async fn main() -> Result<()> {
         "placements" => placements(&args[1..]).await,
         "start" | "stop" | "remove" => placement_action(command, &args[1..]).await,
         "logs" => logs(&args[1..]).await,
+        "promote" => promote(&args[1..]),
         _ => {
-            eprintln!("使い方: liru-cluster-controller <serve|issue|nodes|deploy|placements|start|stop|remove|logs> --config <path> [引数]");
+            eprintln!("使い方: liru-cluster-controller <serve|issue|nodes|deploy|placements|start|stop|remove|logs|promote> --config <path> [引数]");
             std::process::exit(2);
         }
     }
@@ -83,16 +88,36 @@ struct ControllerState {
     client_tls: Arc<rustls::ClientConfig>,
 }
 
-/// `serve`: CA と台帳を用意し、mTLS の API サーバを起動する。
+/// `serve`: 設定のモードに応じて、マスターまたはスレーブとして起動する。
 async fn serve(args: &[String]) -> Result<()> {
     let config = ControllerConfig::load(&config_path(args)?)?;
     std::fs::create_dir_all(&config.state_dir).context("状態ディレクトリを作れません")?;
+    if config.is_slave() {
+        serve_slave(config).await
+    } else {
+        serve_master(config).await
+    }
+}
+
+/// マスターの `serve`: CA と台帳を用意し、mTLS の API サーバを起動する。
+///
+/// あわせて、台帳へ自ノードとスレーブの role を付け、
+/// スレーブが設定されていればレプリケーション配送タスクを起動する。
+async fn serve_master(config: ControllerConfig) -> Result<()> {
     ca::ensure_ca(&config)?;
     ca::ensure_server_cert(&config)?;
     ca::ensure_client_cert(&config)?;
 
+    let mut ledger = Ledger::open(&config.ledger_path())?;
+    if let Some(name) = &config.self_name {
+        ledger.set_node_role(name, "controller-master")?;
+    }
+    if let Some(name) = &config.slave_name {
+        ledger.set_node_role(name, "controller-slave")?;
+    }
+
     let state = Arc::new(ControllerState {
-        ledger: Arc::new(Mutex::new(Ledger::open(&config.ledger_path())?)),
+        ledger: Arc::new(Mutex::new(ledger)),
         client_tls: http::client_config(
             &config.ca_cert_path(),
             &config.client_cert_path(),
@@ -112,11 +137,202 @@ async fn serve(args: &[String]) -> Result<()> {
         config.bind_ip, config.port
     );
 
+    // レプリケーション配送は、本来の処理とは独立したタスクで回す
+    // （スレーブ停止中でも報告や操作は受け続けるため）。
+    if config.slave_ip.is_some() {
+        let shipper_ledger = state.ledger.clone();
+        let shipper_tls = state.client_tls.clone();
+        let shipper_config = config.clone();
+        tokio::spawn(async move {
+            replication::run_shipper(shipper_ledger, shipper_tls, shipper_config).await;
+        });
+    }
+
     http::serve(listener, tls, move |request: Request| {
         let state = state.clone();
         async move { handle_request(&state, request).await }
     })
     .await
+}
+
+/// スレーブの `serve`: 台帳複製の受け取りと、複製の読み取りだけを待ち受ける。
+///
+/// CA はマスターから複製されたものを使う。CA がまだ無い状態では
+/// 起動を拒否する（勝手に別の CA を作ると、複製も昇格もできなくなるため。
+/// 初期配置はマスターから CA を写すブートストラップが前提。手順は PHASE2.md）。
+/// 自前のサーバ／クライアント証明書は、複製された CA からその場で発行する。
+async fn serve_slave(config: ControllerConfig) -> Result<()> {
+    if !config.ca_cert_path().exists() || !config.ca_key_path().exists() {
+        anyhow::bail!(
+            "CA がまだ配置されていません。先にマスターから CA 証明書と鍵を {} へ配置してください",
+            config.state_dir.display()
+        );
+    }
+    ca::ensure_server_cert(&config)?;
+    ca::ensure_client_cert(&config)?;
+
+    let store = Arc::new(replication::ReplicaStore::open(&config)?);
+    let tls = http::server_config(
+        &config.ca_cert_path(),
+        &config.server_cert_path(),
+        &config.server_key_path(),
+    )?;
+    let listener = TcpListener::bind((config.bind_ip.as_str(), config.port))
+        .await
+        .with_context(|| format!("待ち受けできません: {}:{}", config.bind_ip, config.port))?;
+    eprintln!(
+        "liru-cluster-controller (slave): {}:{} で待ち受け中",
+        config.bind_ip, config.port
+    );
+
+    http::serve(listener, tls, move |request: Request| {
+        let store = store.clone();
+        async move { handle_slave_request(&store, request) }
+    })
+    .await
+}
+
+/// スレーブ側 API のルーティング。
+///
+/// 受け取り（replication）はコントローラ証明書を持つ接続だけに限る。
+/// 読み取り（nodes / containers）は複製の一時コピーから返す。
+/// 報告と配置操作は受け付けない（マスターの役目）。
+fn handle_slave_request(store: &Arc<replication::ReplicaStore>, request: Request) -> Response {
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/healthz") => Response::json(
+            200,
+            &serde_json::json!({"status": "ok", "mode": "slave", "generation": store.generation()}),
+        ),
+        ("GET", "/api/nodes") => {
+            if !store.has_replica() {
+                return error_response(503, "まだ複製が届いていません");
+            }
+            match store.with_read_ledger(|ledger| ledger.list_nodes()) {
+                Ok(nodes) => Response::json(200, &nodes),
+                Err(err) => error_response(500, &err.to_string()),
+            }
+        }
+        ("GET", "/api/containers") => {
+            if !store.has_replica() {
+                return error_response(503, "まだ複製が届いていません");
+            }
+            match store.with_read_ledger(|ledger| ledger.list_containers()) {
+                Ok(containers) => Response::json(200, &containers),
+                Err(err) => error_response(500, &err.to_string()),
+            }
+        }
+        ("POST", "/api/replication/snapshot")
+        | ("POST", "/api/replication/wal")
+        | ("POST", "/api/replication/keys") => handle_replication(store, &request),
+        ("POST", "/api/nodes/report") => {
+            error_response(403, "スレーブはノード報告を受け付けません")
+        }
+        _ if request.path.starts_with("/api/placements") => {
+            error_response(403, "スレーブは配置操作を受け付けません")
+        }
+        _ => error_response(404, "not found"),
+    }
+}
+
+/// レプリケーション受け取りの共通処理（スレーブ側）。
+fn handle_replication(store: &Arc<replication::ReplicaStore>, request: &Request) -> Response {
+    if !identity_matches(request.peer_name.as_deref(), CONTROLLER_NAME) {
+        return error_response(403, "レプリケーションはコントローラからだけ受け付けます");
+    }
+    use base64::Engine as _;
+    match request.path.as_str() {
+        "/api/replication/snapshot" => {
+            let data: SnapshotData = match serde_json::from_slice(&request.body) {
+                Ok(data) => data,
+                Err(err) => return error_response(400, &err.to_string()),
+            };
+            let bytes = match base64::engine::general_purpose::STANDARD.decode(&data.data_b64) {
+                Ok(bytes) => bytes,
+                Err(err) => return error_response(400, &err.to_string()),
+            };
+            match store.apply_snapshot(data.generation, &bytes) {
+                Ok(()) => Response::json(200, &serde_json::json!({"ok": true})),
+                Err(err) => error_response(500, &err.to_string()),
+            }
+        }
+        "/api/replication/wal" => {
+            let chunk: WalChunk = match serde_json::from_slice(&request.body) {
+                Ok(chunk) => chunk,
+                Err(err) => return error_response(400, &err.to_string()),
+            };
+            let bytes = match base64::engine::general_purpose::STANDARD.decode(&chunk.data_b64) {
+                Ok(bytes) => bytes,
+                Err(err) => return error_response(400, &err.to_string()),
+            };
+            match store.apply_wal(chunk.generation, chunk.offset, &bytes) {
+                Ok(()) => Response::json(200, &serde_json::json!({"ok": true})),
+                Err(replication::ApplyError::Conflict(message)) => {
+                    error_response(409, &message)
+                }
+                Err(replication::ApplyError::Other(err)) => {
+                    error_response(500, &err.to_string())
+                }
+            }
+        }
+        "/api/replication/keys" => {
+            let keys: KeyBundle = match serde_json::from_slice(&request.body) {
+                Ok(keys) => keys,
+                Err(err) => return error_response(400, &err.to_string()),
+            };
+            match store.apply_keys(&keys) {
+                Ok(()) => Response::json(200, &serde_json::json!({"ok": true})),
+                Err(err) => error_response(500, &err.to_string()),
+            }
+        }
+        _ => error_response(404, "not found"),
+    }
+}
+
+/// `promote`: スレーブをマスターへ昇格させる準備をする（手動切替）。
+///
+/// サービス停止中に実行する前提で、待ち受けが生きていたら中止する。
+/// 複製台帳の健全性を確認し、自ノードの role を controller-master へ付け替え、
+/// 設定ファイルの mode を master へ書き換える。実際の切替は、
+/// この後にサービスを起動した時点で起きる。手順全体は PHASE2.md に残す。
+fn promote(args: &[String]) -> Result<()> {
+    let path = config_path(args)?;
+    let config = ControllerConfig::load(&path)?;
+    if !config.is_slave() {
+        anyhow::bail!("この設定はスレーブではありません (mode = {})", config.mode);
+    }
+    let addr = format!("{}:{}", config.bind_ip, config.port);
+    if std::net::TcpStream::connect(addr.as_str()).is_ok() {
+        anyhow::bail!(
+            "コントローラが {} で待ち受けています。先にサービスを停止してください",
+            addr
+        );
+    }
+    let store = replication::ReplicaStore::open(&config)?;
+    if !store.has_replica() {
+        anyhow::bail!("複製台帳がまだ届いていません。昇格できません");
+    }
+    let node_count = store.with_read_ledger(|ledger| Ok(ledger.list_nodes()?.len()))?;
+    {
+        // 昇格後の台帳としてそのまま使うため、本体へ直接 role を付け替える
+        // （サービス停止中なので、複製の適用との競合は無い）。
+        let mut ledger = Ledger::open(&config.ledger_path())?;
+        if let Some(name) = &config.self_name {
+            ledger.set_node_role(name, "controller-master")?;
+        }
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("設定ファイルを読めません: {}", path.display()))?;
+    let rewritten = replication::rewrite_config_for_promotion(&text);
+    std::fs::write(&path, rewritten)
+        .with_context(|| format!("設定ファイルを書けません: {}", path.display()))?;
+    println!(
+        "昇格の準備ができました（台帳のノード {} 件を確認）",
+        node_count
+    );
+    println!("設定ファイルの mode を master へ書き換えました: {}", path.display());
+    println!("この後にサービスを起動すると、このノードがマスターとして動き出します。");
+    println!("旧マスターの扱いは PHASE2.md の手動切替手順を見てください。");
+    Ok(())
 }
 
 /// JSON のエラーレスポンスを作る。
@@ -132,6 +348,13 @@ async fn handle_request(state: &ControllerState, request: Request) -> Response {
             let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
             match ledger.list_nodes() {
                 Ok(nodes) => Response::json(200, &nodes),
+                Err(err) => error_response(500, &err.to_string()),
+            }
+        }
+        ("GET", "/api/containers") => {
+            let ledger = state.ledger.lock().expect("台帳ロックが壊れています");
+            match ledger.list_containers() {
+                Ok(containers) => Response::json(200, &containers),
                 Err(err) => error_response(500, &err.to_string()),
             }
         }
