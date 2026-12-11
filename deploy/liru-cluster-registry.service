@@ -1,0 +1,18 @@
+# Liru Cluster レジストリ（registry:2 + Wasabi S3）の systemd ユニット。
+# 配置先: /etc/systemd/system/liru-cluster-registry.service
+# 実体は Docker コンテナ liru-registry。起動スクリプトが Wasabi 認証情報を
+# CSV（0600）から読み取って環境変数へ渡すため、このユニットに秘密は書かない。
+[Unit]
+Description=Liru Cluster Registry (registry:2, Wasabi S3 backend)
+After=network-online.target docker.service tailscaled.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/home/cocoa/liru-cluster/registry/run-registry.sh
+ExecStop=/usr/bin/docker stop liru-registry
+
+[Install]
+WantedBy=multi-user.target
