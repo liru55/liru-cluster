@@ -1,6 +1,6 @@
 // main.ts — Liru Cluster クラスタビューのフロント。
 // 「見るだけ」の最小画面：ノード一覧（状態・CPU・メモリ・ディスク）と
-// コンテナ一覧（配置・状態）とボリューム一覧（配置・使用量・プール合算）を、
+// コンテナ一覧（配置・状態）とボリューム一覧（所在・同期状態・使用量・プール合算）を、
 // バックエンドの /api/nodes / /api/containers / /api/volumes から
 // 定期取得して描く。操作系は持たない。
 import { createWebApp, webRef, type WebComponentDefinition, type WebRef, type WebVNode } from "@liru/runtime";
@@ -32,18 +32,35 @@ type ContainerRecord = {
   docker_id: string | null;
 };
 
+/** シャードボリュームの同期状態の集計（台帳の shards 表から導出）。 */
+type ShardSyncSummary = {
+  total: number;
+  synced: number;
+  pending: number;
+  none: number;
+  /** synced / pending / none / unknown（未報告）。 */
+  overall: string;
+};
+
 /** コントローラ台帳のボリューム 1 件（フェーズ3）。 */
 type VolumeRecord = {
   id: number;
   name: string;
+  /** 実体の方式（local = LUKS 単純配置 / shard = シャード層）。旧応答では欠ける。 */
+  kind?: string;
   size_bytes: number | null;
+  /** 正本（実体）のあるノード名。 */
   node_name: string | null;
+  /** 複製先ノード名（shard でミラーありの場合）。旧応答では欠ける。 */
+  replica_node_name?: string | null;
   encryption_key_id: string | null;
   state: string;
   entity_state: string;
   usage_bytes: number | null;
   path: string | null;
   used_by: string[];
+  /** 同期状態の集計（shard のみ。旧応答では欠ける）。 */
+  shard_sync?: ShardSyncSummary | null;
 };
 
 /** バックエンドの取得状態。 */
@@ -242,6 +259,48 @@ function containersSection(): WebVNode {
   );
 }
 
+/** ボリュームの所在セル：local は所在ノードのみ、shard は正本と複製先を出す。 */
+function volumeLocationCell(volume: VolumeRecord): WebVNode {
+  if (volume.kind === "shard") {
+    return el(
+      "td",
+      {},
+      el("div", {}, t(`正本 ${volume.node_name ?? "—"}`)),
+      el(
+        "div",
+        { class: "loc-sub" },
+        t(`複製 ${volume.replica_node_name ?? "なし"}`),
+      ),
+    );
+  }
+  // local 方式（旧応答で kind が欠ける場合も含む）は所在ノードをそのまま出す。
+  return el("td", {}, t(volume.node_name ?? "—"));
+}
+
+/** ボリュームの同期セル：shard のみ。状態が取れない場合は「不明」と正直に出す。 */
+function volumeSyncCell(volume: VolumeRecord): WebVNode {
+  if (volume.kind !== "shard") {
+    return el("td", {}, t("—"));
+  }
+  const summary = volume.shard_sync;
+  if (!summary || summary.total === 0) {
+    // 集計が無い（旧コントローラ）か、主ノードの報告がまだ無い。
+    return el("td", {}, el("span", { class: "badge badge-stopped" }, t("不明")));
+  }
+  const badgeClass =
+    summary.overall === "synced"
+      ? "badge badge-running"
+      : summary.overall === "pending"
+        ? "badge badge-stale"
+        : "badge badge-stopped";
+  return el(
+    "td",
+    {},
+    el("span", { class: badgeClass }, t(summary.overall)),
+    t(` ${summary.synced}/${summary.total}`),
+  );
+}
+
 /** ボリューム 1 行。 */
 function volumeRow(volume: VolumeRecord): WebVNode {
   const usagePct =
@@ -251,8 +310,17 @@ function volumeRow(volume: VolumeRecord): WebVNode {
   return el(
     "tr",
     {},
-    el("td", {}, t(volume.name)),
-    el("td", {}, t(volume.node_name ?? "—")),
+    el(
+      "td",
+      {},
+      t(volume.name),
+      when(
+        volume.kind != null,
+        el("span", { class: "badge" }, t(volume.kind as string)),
+      ),
+    ),
+    volumeLocationCell(volume),
+    volumeSyncCell(volume),
     el("td", { class: "num" }, t(fmtBytes(volume.size_bytes))),
     el(
       "td",
@@ -312,7 +380,8 @@ function volumesSection(): WebVNode {
             "tr",
             {},
             el("th", {}, t("名前")),
-            el("th", {}, t("配置ノード")),
+            el("th", {}, t("所在")),
+            el("th", {}, t("同期")),
             el("th", { class: "num" }, t("容量")),
             el("th", {}, t("使用量")),
             el("th", {}, t("状態（実体 / 台帳）")),

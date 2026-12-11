@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use liru_cluster_common::timeutil::now_rfc3339;
 use liru_cluster_common::types::{
     cluster_volume_name, ContainerRecord, ContainerSpec, NodeRecord, NodeReport, PlacementRecord,
-    ShardRecord, VolumeRecord,
+    ShardRecord, ShardSyncSummary, VolumeRecord, VOLUME_KIND_SHARD,
 };
 use rusqlite::{params, Connection};
 
@@ -550,8 +550,53 @@ impl Ledger {
         drop(stmt);
         for volume in &mut volumes {
             volume.used_by = self.volume_used_by(&volume.name)?;
+            // シャード方式のボリュームには、所在表（shards）から導出した
+            // 同期状態の集計を付ける（ビュー改善、2026-12-11）。
+            // local 方式には付けない（複製の概念が無いため）。
+            if volume.kind == VOLUME_KIND_SHARD {
+                volume.shard_sync = Some(self.shard_sync_summary(volume.id)?);
+            }
         }
         Ok(volumes)
+    }
+
+    /// ボリュームのシャード同期状態を、所在表の状態別件数で集計する。
+    ///
+    /// 所在行がまだ無い（主ノードの報告が未着）場合は総数 0 になり、
+    /// 全体状態は `unknown` になる（分からないものを同期済みにしない）。
+    /// 想定外の状態文字列は総数にだけ数え、全体状態は「未完了」側
+    /// （`pending`）へ倒れるよう、既知3状態の合計との差で補正する。
+    fn shard_sync_summary(&self, volume_id: i64) -> Result<ShardSyncSummary> {
+        let mut stmt = self.conn.prepare(
+            "SELECT replica_state, COUNT(*) FROM shards
+             WHERE volume_id = ?1 GROUP BY replica_state",
+        )?;
+        let rows = stmt.query_map(params![volume_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let (mut synced, mut pending, mut none) = (0u64, 0u64, 0u64);
+        let mut total: u64 = 0;
+        for row in rows {
+            let (state, count) = row?;
+            let count = count as u64;
+            total += count;
+            match state.as_str() {
+                "synced" => synced = count,
+                "pending" => pending = count,
+                "none" => none = count,
+                _ => {}
+            }
+        }
+        drop(stmt);
+        let mut summary = ShardSyncSummary::from_counts(synced, pending, none);
+        if summary.total != total {
+            // 想定外の状態文字列があった分は、未完了として扱う
+            // （行があるのに unknown や synced とは言わない）。
+            summary.pending += total - summary.total;
+            summary.total = total;
+            summary.overall = "pending".to_string();
+        }
+        Ok(summary)
     }
 
     /// そのボリュームを使っている配置を `<ノード名>/<コンテナ名>` で返す。
@@ -721,6 +766,8 @@ fn volume_from_row(row: &rusqlite::Row) -> rusqlite::Result<VolumeRecord> {
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
         kind: row.get(12)?,
+        // 同期集計は一覧クエリ側で shards 表から付ける（行マッピングでは付けない）。
+        shard_sync: None,
     })
 }
 
@@ -1229,6 +1276,85 @@ mod tests {
         assert_eq!(shards.len(), 1);
         assert_eq!(shards[0].replica_state, "none");
         assert_eq!(shards[0].replica_node_name, None);
+        Ok(())
+    }
+
+    /// 一覧取得で、シャードボリュームに同期状態の集計が付き、
+    /// local ボリュームには付かないことを確かめる（ビュー改善、2026-12-11）。
+    #[test]
+    fn list_volumes_includes_shard_sync_summary() -> Result<()> {
+        use liru_cluster_common::types::{ShardReportEntry, ShardVolumeReport};
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        let mut report_b = sample_report();
+        report_b.name = "node-b".to_string();
+        ledger.upsert_node_report(&report_b)?;
+
+        let shard = ledger.create_volume_record(
+            "shard-a",
+            256 * 1024 * 1024,
+            "node-a",
+            Some("volkey-002"),
+            None,
+            "shard",
+            Some("node-b"),
+        )?;
+        ledger.create_volume_record("vol-a", 1024, "node-a", None, None, "local", None)?;
+
+        // 報告がまだ無いシャードボリュームは、総数 0 で unknown。
+        let volumes = ledger.list_volumes()?;
+        let summary = volumes
+            .iter()
+            .find(|v| v.id == shard.id)
+            .and_then(|v| v.shard_sync.clone())
+            .expect("シャードボリュームには集計が付く");
+        assert_eq!(summary.total, 0);
+        assert_eq!(summary.overall, "unknown");
+        // local ボリュームには集計が付かない。
+        let local = volumes.iter().find(|v| v.name == "vol-a").unwrap();
+        assert_eq!(local.shard_sync, None);
+
+        // synced 1 + pending 1 の報告 → 全体は pending。
+        let mut report = sample_report();
+        report.shard_volumes = vec![ShardVolumeReport {
+            volume: "shard-a".to_string(),
+            role: "primary".to_string(),
+            entries: vec![
+                ShardReportEntry {
+                    file_path: "/data.bin".to_string(),
+                    file_id: 1,
+                    index: 0,
+                    version: 1,
+                    replica_state: "synced".to_string(),
+                },
+                ShardReportEntry {
+                    file_path: "/data.bin".to_string(),
+                    file_id: 1,
+                    index: 1,
+                    version: 1,
+                    replica_state: "pending".to_string(),
+                },
+            ],
+        }];
+        ledger.upsert_node_report(&report)?;
+        let volumes = ledger.list_volumes()?;
+        let summary = volumes
+            .iter()
+            .find(|v| v.id == shard.id)
+            .and_then(|v| v.shard_sync.clone())
+            .unwrap();
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.synced, 1);
+        assert_eq!(summary.pending, 1);
+        assert_eq!(summary.overall, "pending");
+
+        // 全部 synced になった報告 → 全体は synced。
+        report.shard_volumes[0].entries[1].replica_state = "synced".to_string();
+        ledger.upsert_node_report(&report)?;
+        let volume = ledger.get_volume(shard.id)?.unwrap();
+        let summary = volume.shard_sync.unwrap();
+        assert_eq!(summary.synced, 2);
+        assert_eq!(summary.overall, "synced");
         Ok(())
     }
 }

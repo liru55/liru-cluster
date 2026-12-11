@@ -413,6 +413,58 @@ fn default_volume_kind() -> String {
     VOLUME_KIND_LOCAL.to_string()
 }
 
+/// シャードボリュームの同期状態の集計（台帳の shards 表から導出）。
+///
+/// チャンク単位の `replica_state`（`synced` / `pending` / `none`）を
+/// ボリューム単位に数えたもの。クラスタビューで「どの程度同期できているか」を
+/// 一覧で見せるために使う（ビュー改善、2026-12-11）。
+/// 状態の正はあくまで shards 表であり、これはその読み取り専用の集計。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ShardSyncSummary {
+    /// 所在が記録されているチャンクの総数。0 は「まだ報告が無い」。
+    pub total: u64,
+    /// 複製まで完了しているチャンク数。
+    pub synced: u64,
+    /// 複製待ち（縮退中・修復中）のチャンク数。
+    pub pending: u64,
+    /// 複製を持たないチャンク数（ミラーなしボリューム）。
+    pub none: u64,
+    /// 全体の状態：`synced` / `pending` / `none` / `unknown`（未報告）。
+    /// 導出規則は [`ShardSyncSummary::from_counts`] を参照。
+    pub overall: String,
+}
+
+impl ShardSyncSummary {
+    /// 状態別の件数から集計を作る。
+    ///
+    /// 全体状態の導出規則：
+    /// - 総数が 0（主ノードからまだ報告が届いていない）→ `unknown`。
+    ///   分からないものを同期済みとは言わない（正直な表示のため）。
+    /// - 全部が `none` → `none`（ミラーなし。複製そのものが無い）。
+    /// - 全部が `synced` → `synced`。
+    /// - それ以外（pending を含む、または synced と none の混在）→ `pending`。
+    ///   一部でも未完了なら「同期できていない」側に倒す。内訳は件数で併記する。
+    pub fn from_counts(synced: u64, pending: u64, none: u64) -> Self {
+        let total = synced + pending + none;
+        let overall = if total == 0 {
+            "unknown"
+        } else if none == total {
+            "none"
+        } else if synced == total {
+            "synced"
+        } else {
+            "pending"
+        };
+        ShardSyncSummary {
+            total,
+            synced,
+            pending,
+            none,
+            overall: overall.to_string(),
+        }
+    }
+}
+
 /// 台帳に記録されたボリューム 1 件分。
 ///
 /// `GET /api/volumes` とコントローラ CLI、クラスタビューで使う。
@@ -450,6 +502,11 @@ pub struct VolumeRecord {
     pub created_at: String,
     /// 更新時刻（RFC 3339、UTC）。
     pub updated_at: String,
+    /// シャード方式の同期状態の集計（台帳が一覧取得時に shards 表から付ける）。
+    /// `local` 方式では付かない（`None`）。旧版の応答には含まれないため、
+    /// 欠けた場合は `None` とみなす。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_sync: Option<ShardSyncSummary>,
 }
 
 /// ボリューム作成リクエスト（コントローラ API 用）。
@@ -798,5 +855,53 @@ mod publish_tests {
         );
         spec.ports.clear();
         assert_eq!(publish_service_url(&spec), None);
+    }
+
+    /// 同期集計の全体状態の導出規則を確かめる。
+    #[test]
+    fn shard_sync_overall_derivation() {
+        // 未報告（総数 0）は unknown。同期済みとは言わない。
+        let summary = ShardSyncSummary::from_counts(0, 0, 0);
+        assert_eq!(summary.total, 0);
+        assert_eq!(summary.overall, "unknown");
+        // 全部 synced。
+        let summary = ShardSyncSummary::from_counts(3, 0, 0);
+        assert_eq!(summary.overall, "synced");
+        // 全部 none（ミラーなし）。
+        let summary = ShardSyncSummary::from_counts(0, 0, 2);
+        assert_eq!(summary.overall, "none");
+        // pending を含む混在は pending 側へ倒す。
+        let summary = ShardSyncSummary::from_counts(2, 1, 0);
+        assert_eq!(summary.total, 3);
+        assert_eq!(summary.overall, "pending");
+        // synced と none の混在も「全部同期済み」ではないので pending。
+        let summary = ShardSyncSummary::from_counts(1, 0, 1);
+        assert_eq!(summary.overall, "pending");
+    }
+
+    /// `shard_sync` を含まない旧版 JSON を読んでも `None` になることと、
+    /// 集計を含む場合は往復で保持されることを確かめる（後方互換）。
+    #[test]
+    fn volume_record_shard_sync_serde() {
+        let legacy = r#"{
+            "id": 1, "name": "vol-a", "kind": "shard", "size_bytes": 1024,
+            "node_name": "node-a", "replica_node_name": "node-b",
+            "encryption_key_id": null, "state": "active",
+            "entity_state": "open", "usage_bytes": null, "path": null,
+            "used_by": [], "created_at": "2026-12-11T00:00:00Z",
+            "updated_at": "2026-12-11T00:00:00Z"
+        }"#;
+        let record: VolumeRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(record.shard_sync, None);
+
+        let mut record = record;
+        record.shard_sync = Some(ShardSyncSummary::from_counts(2, 1, 0));
+        let encoded = serde_json::to_string(&record).unwrap();
+        let decoded: VolumeRecord = serde_json::from_str(&encoded).unwrap();
+        let summary = decoded.shard_sync.unwrap();
+        assert_eq!(summary.total, 3);
+        assert_eq!(summary.synced, 2);
+        assert_eq!(summary.pending, 1);
+        assert_eq!(summary.overall, "pending");
     }
 }

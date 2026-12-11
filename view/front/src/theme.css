@@ -146,6 +146,12 @@ th.num {
   margin-left: 0;
 }
 
+/* ボリューム所在の2行目（複製先）。 */
+.loc-sub {
+  color: var(--muted);
+  font-size: 12px;
+}
+
 .disk {
   display: flex;
   align-items: center;
