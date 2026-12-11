@@ -1,0 +1,1 @@
+{"command":["postgres"],"env":["PGDATA=/data/pgdata"],"image":"100.76.253.85:47640/liru/postgres:17","memory_bytes":1073741824,"name":"pg-cluster","network_mode":"host","restart_policy":"unless-stopped","volumes":[{"read_only":false,"source":"cluster:pg-data","target":"/data"}]}
