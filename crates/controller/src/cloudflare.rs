@@ -363,7 +363,7 @@ mod tests {
     /// トンネル名と CNAME 向き先の形を固定する。
     #[test]
     fn tunnel_name_and_target() {
-        assert_eq!(tunnel_name("cocoa-3"), "liru-cluster-cocoa-3");
+        assert_eq!(tunnel_name("node-c"), "liru-cluster-node-c");
         assert_eq!(
             cname_target("11111111-2222-3333-4444-555555555555"),
             "11111111-2222-3333-4444-555555555555.cfargotunnel.com"
@@ -374,16 +374,16 @@ mod tests {
     #[test]
     fn ingress_is_sorted_with_catch_all() {
         let entries = vec![
-            ("b.a0.lc".to_string(), "http://127.0.0.1:2".to_string()),
-            ("a.a0.lc".to_string(), "http://127.0.0.1:1".to_string()),
-            ("a.a0.lc".to_string(), "http://127.0.0.1:9".to_string()),
+            ("b.example.com".to_string(), "http://127.0.0.1:2".to_string()),
+            ("a.example.com".to_string(), "http://127.0.0.1:1".to_string()),
+            ("a.example.com".to_string(), "http://127.0.0.1:9".to_string()),
         ];
         let config = ingress_config(&entries);
         let rules = config["ingress"].as_array().expect("ingress 配列");
         assert_eq!(rules.len(), 3);
-        assert_eq!(rules[0]["hostname"], "a.a0.lc");
+        assert_eq!(rules[0]["hostname"], "a.example.com");
         assert_eq!(rules[0]["service"], "http://127.0.0.1:1");
-        assert_eq!(rules[1]["hostname"], "b.a0.lc");
+        assert_eq!(rules[1]["hostname"], "b.example.com");
         assert_eq!(rules[2]["service"], "http_status:404");
         assert!(rules[2].get("hostname").is_none());
     }

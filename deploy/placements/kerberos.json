@@ -1,1 +1,1 @@
-{"command":["/home/cocoa/liru-stack/bin/kerberos","run","/home/cocoa/liru-stack/kerberos/kerberos.toml"],"image":"100.76.253.85:47640/liru/liru-stack:1.0","memory_bytes":268435456,"name":"kerberos","network_mode":"host","restart_policy":"unless-stopped"}
+{"command":["/home/cocoa/liru-stack/bin/kerberos","run","/home/cocoa/liru-stack/kerberos/kerberos.toml"],"image":"100.64.0.10:47640/liru/liru-stack:1.0","memory_bytes":268435456,"name":"kerberos","network_mode":"host","restart_policy":"unless-stopped"}

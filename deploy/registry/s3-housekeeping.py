@@ -20,7 +20,7 @@ CSV_PATH = os.environ.get(
     "WASABI_REGISTRY_CSV",
     os.path.expanduser("~/liru-cluster/wasabi-registry-credentials.csv"),
 )
-BUCKET = "liru-cluster-registry"
+BUCKET = "example-cluster-registry"
 ENDPOINT = "https://s3.eu-central-1.wasabisys.com"
 REGION = "eu-central-1"
 

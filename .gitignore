@@ -7,3 +7,14 @@
 *.crt
 *.csr
 state/
+
+# 認証情報そのものは絶対にリポジトリに入れない
+*credentials*.csv
+*credentials*.json
+htpasswd
+.env
+.env.*
+!.env.example
+*.pem
+*token*.txt
+*secret*

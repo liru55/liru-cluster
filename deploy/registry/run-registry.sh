@@ -11,8 +11,8 @@ set -eu
 BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
 CRED_CSV="${WASABI_REGISTRY_CSV:-$BASE_DIR/../wasabi-registry-credentials.csv}"
 REGISTRY_NAME="${REGISTRY_NAME:-liru-registry}"
-REGISTRY_BIND="${REGISTRY_BIND:-100.76.253.85:47640}" # host ネットワークでの待ち受け先（Tailscale のみ）
-S3_BUCKET="${S3_BUCKET:-liru-cluster-registry}"
+REGISTRY_BIND="${REGISTRY_BIND:-100.64.0.10:47640}" # host ネットワークでの待ち受け先（Tailscale のみ）
+S3_BUCKET="${S3_BUCKET:-example-cluster-registry}"
 S3_REGION="${S3_REGION:-eu-central-1}"
 S3_ENDPOINT="${S3_ENDPOINT:-https://s3.eu-central-1.wasabisys.com}"
 
@@ -41,7 +41,7 @@ fi
 
 docker rm -f "$REGISTRY_NAME" >/dev/null 2>&1 || true
 
-# ネットワークは host を使う。このノード（cocoa-docker-1）では Docker ブリッジ
+# ネットワークは host を使う。このノードでは Docker ブリッジ
 # からの外向き通信が成立しない（NAT 越しの egress が通らない）ことを実機で
 # 確認したため。代わりにレジストリ自身の待ち受けを Tailscale アドレスだけへ
 # 絞る（REGISTRY_HTTP_ADDR）ので、公開範囲は従来どおり Tailscale 内のみ。

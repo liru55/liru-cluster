@@ -806,18 +806,18 @@ mod publish_tests {
     /// 公開ホスト名の検証：ゾーン配下のサブドメインだけを通す。
     #[test]
     fn publish_hostname_validation() {
-        assert!(valid_publish_hostname("app.a0.lc", "a0.lc"));
-        assert!(valid_publish_hostname("deep.sub.a0.lc", "a0.lc"));
+        assert!(valid_publish_hostname("app.example.com", "example.com"));
+        assert!(valid_publish_hostname("deep.sub.example.com", "example.com"));
         // apex 自体は対象外。
-        assert!(!valid_publish_hostname("a0.lc", "a0.lc"));
+        assert!(!valid_publish_hostname("example.com", "example.com"));
         // ゾーン外は不可。
-        assert!(!valid_publish_hostname("app.example.com", "a0.lc"));
-        assert!(!valid_publish_hostname("appa0.lc", "a0.lc"));
+        assert!(!valid_publish_hostname("app.example.com", "example.org"));
+        assert!(!valid_publish_hostname("appexample.com", "example.com"));
         // ラベル規則違反は不可。
-        assert!(!valid_publish_hostname("-bad.a0.lc", "a0.lc"));
-        assert!(!valid_publish_hostname("bad-.a0.lc", "a0.lc"));
-        assert!(!valid_publish_hostname("bad_name.a0.lc", "a0.lc"));
-        assert!(!valid_publish_hostname("a..a0.lc", "a0.lc"));
+        assert!(!valid_publish_hostname("-bad.example.com", "example.com"));
+        assert!(!valid_publish_hostname("bad-.example.com", "example.com"));
+        assert!(!valid_publish_hostname("bad_name.example.com", "example.com"));
+        assert!(!valid_publish_hostname("a..example.com", "example.com"));
     }
 
     /// 向き先サービスは host_port を持つ最初のポート公開から決まる。
