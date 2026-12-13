@@ -390,13 +390,17 @@ impl BackupEngine {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).context("記録ディレクトリを作れません")?;
         }
-        let text = serde_json::to_string_pretty(index).context("実行記録の JSON 化に失敗しました")?;
+        let text =
+            serde_json::to_string_pretty(index).context("実行記録の JSON 化に失敗しました")?;
         crate::ca::write_secret(&path, &text)
     }
 
     /// 状態の要約（API の応答用）。
     pub fn status_json(&self) -> serde_json::Value {
-        let index = self.index.lock().expect("バックアップ記録ロックが壊れています");
+        let index = self
+            .index
+            .lock()
+            .expect("バックアップ記録ロックが壊れています");
         serde_json::json!({
             "bucket": self.backup_config.bucket,
             "prefix": self.backup_config.prefix,
@@ -449,12 +453,7 @@ impl BackupEngine {
     }
 
     /// エージェントへバイト列を POST する（書き戻しのチャンク用）。
-    async fn agent_post_bytes(
-        &self,
-        node: &NodeRecord,
-        path: &str,
-        body: &[u8],
-    ) -> Result<()> {
+    async fn agent_post_bytes(&self, node: &NodeRecord, path: &str, body: &[u8]) -> Result<()> {
         let ip: IpAddr = node
             .tailscale_ip
             .parse()
@@ -525,7 +524,18 @@ impl BackupEngine {
         node: &NodeRecord,
         volume: &VolumeRecord,
     ) -> Result<serde_json::Value> {
-        let key_b64 = self.volume_key_b64(volume)?;
+        // shard 方式は平文化（2026-12-12）以降、鍵なしで開ける。
+        // 鍵がある既存ボリュームは移行用鍵として渡し、無ければ空で送る。
+        let key_b64 = match self.volume_key_b64(volume) {
+            Ok(key) => key,
+            Err(err) => {
+                if volume.kind == VOLUME_KIND_SHARD {
+                    String::new()
+                } else {
+                    return Err(err);
+                }
+            }
+        };
         let path = if volume.kind == VOLUME_KIND_SHARD {
             format!("/shard-volumes/{}/open", volume.name)
         } else {
@@ -548,7 +558,10 @@ impl BackupEngine {
             *active = Some(run_id.clone());
         }
         {
-            let mut index = self.index.lock().expect("バックアップ記録ロックが壊れています");
+            let mut index = self
+                .index
+                .lock()
+                .expect("バックアップ記録ロックが壊れています");
             index.runs.insert(
                 0,
                 BackupRunRecord {
@@ -576,11 +589,7 @@ impl BackupEngine {
         let result = self.execute_run_inner(run_id).await;
         let (status, detail, ok, failed) = match result {
             Ok((ok, failed, notes)) => {
-                let status = if failed.is_empty() {
-                    "ok"
-                } else {
-                    "partial"
-                };
+                let status = if failed.is_empty() { "ok" } else { "partial" };
                 (status.to_string(), notes.join(" / "), ok, failed)
             }
             Err(err) => (
@@ -591,7 +600,10 @@ impl BackupEngine {
             ),
         };
         {
-            let mut index = self.index.lock().expect("バックアップ記録ロックが壊れています");
+            let mut index = self
+                .index
+                .lock()
+                .expect("バックアップ記録ロックが壊れています");
             if let Some(record) = index.runs.iter_mut().find(|r| r.run_id == run_id) {
                 record.finished_at = Some(now_rfc3339());
                 record.status = status;
@@ -627,10 +639,7 @@ impl BackupEngine {
         let mut volumes_failed: Vec<String> = Vec::new();
         for volume in &volumes {
             let object = next_object();
-            match self
-                .backup_volume(run_id, &bk, volume, &object)
-                .await
-            {
+            match self.backup_volume(run_id, &bk, volume, &object).await {
                 Ok((entry, component, note)) => {
                     volumes_ok.push(volume.name.clone());
                     if let Some(component) = component {
@@ -802,8 +811,7 @@ impl BackupEngine {
             match self.agent_open_volume(&node, volume).await {
                 Ok(info) => {
                     if let Some(path) = info.get("path").and_then(|p| p.as_str()) {
-                        let mut ledger =
-                            self.ledger.lock().expect("台帳ロックが壊れています");
+                        let mut ledger = self.ledger.lock().expect("台帳ロックが壊れています");
                         let _ = ledger.set_volume_path(volume.id, path);
                     }
                 }
@@ -932,10 +940,7 @@ impl BackupEngine {
         };
         let envelope = build_recovery_envelope(&passphrase, run_id, &master_key_b64, bk)?;
         self.s3
-            .put_object(
-                &self.run_key(run_id, "recovery-envelope.json"),
-                &envelope,
-            )
+            .put_object(&self.run_key(run_id, "recovery-envelope.json"), &envelope)
             .await
             .context("復旧エンベロープの送信に失敗しました")?;
         Ok(true)
@@ -997,11 +1002,7 @@ impl BackupEngine {
     // ---- リストア ----
 
     /// ボリュームのリストアを開始する（背景タスク）。戻り値は作業 ID。
-    pub fn trigger_restore(
-        self: &Arc<Self>,
-        run_id: &str,
-        volume_name: &str,
-    ) -> Result<String> {
+    pub fn trigger_restore(self: &Arc<Self>, run_id: &str, volume_name: &str) -> Result<String> {
         let job_id = format!("restore-{}-{}", new_run_id(), volume_name);
         {
             let mut active = self
@@ -1014,7 +1015,10 @@ impl BackupEngine {
             *active = Some(job_id.clone());
         }
         {
-            let mut index = self.index.lock().expect("バックアップ記録ロックが壊れています");
+            let mut index = self
+                .index
+                .lock()
+                .expect("バックアップ記録ロックが壊れています");
             index.restores.insert(
                 0,
                 RestoreJobRecord {
@@ -1047,7 +1051,10 @@ impl BackupEngine {
             Err(err) => ("failed".to_string(), format!("{:#}", err)),
         };
         {
-            let mut index = self.index.lock().expect("バックアップ記録ロックが壊れています");
+            let mut index = self
+                .index
+                .lock()
+                .expect("バックアップ記録ロックが壊れています");
             if let Some(record) = index.restores.iter_mut().find(|r| r.job_id == job_id) {
                 record.finished_at = Some(now_rfc3339());
                 record.status = status;
@@ -1098,10 +1105,7 @@ impl BackupEngine {
             component.plain_size as usize,
         )?;
         if sha256_hex(&plain) != component.plain_sha256 {
-            anyhow::bail!(
-                "コンポーネント {} のハッシュが一致しません",
-                component.name
-            );
+            anyhow::bail!("コンポーネント {} のハッシュが一致しません", component.name);
         }
         Ok(plain)
     }
@@ -1118,7 +1122,8 @@ impl BackupEngine {
         if let Some(error) = &entry.error {
             anyhow::bail!(
                 "その世代ではボリューム {} は退避できていません: {}",
-                volume_name, error
+                volume_name,
+                error
             );
         }
         let component_name = entry
@@ -1132,7 +1137,9 @@ impl BackupEngine {
             .context("マニフェストにコンポーネント項目がありません")?;
 
         // 台帳の記録を用意する（無ければ鍵ごと復元して作る）。
-        let volume = self.ensure_volume_record(run_id, &bk, &manifest, entry).await?;
+        let volume = self
+            .ensure_volume_record(run_id, &bk, &manifest, entry)
+            .await?;
         if !volume.used_by.is_empty() {
             anyhow::bail!(
                 "配置が使っているボリュームはリストアできません: {}",
@@ -1178,11 +1185,7 @@ impl BackupEngine {
             let start = index * enc_chunk;
             let len = (total_enc - start).min(enc_chunk);
             let enc = self.s3.get_range(&object_key, start, len).await?;
-            let plain = decrypt_chunk(
-                &bk,
-                &chunk_aad(run_id, &component_name, index),
-                &enc,
-            )?;
+            let plain = decrypt_chunk(&bk, &chunk_aad(run_id, &component_name, index), &enc)?;
             hasher.update(&plain);
             let path = format!("{}?offset={}", write_base, index * CHUNK_PLAIN_BYTES as u64);
             self.agent_post_bytes(&node, &path, &plain).await?;
@@ -1365,9 +1368,17 @@ fn agent_response_json(status: u16, raw: &[u8]) -> Result<serde_json::Value> {
 fn agent_error(status: u16, raw: &[u8]) -> anyhow::Error {
     let message = serde_json::from_slice::<serde_json::Value>(raw)
         .ok()
-        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string()))
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.as_str())
+                .map(|s| s.to_string())
+        })
         .unwrap_or_else(|| String::from_utf8_lossy(raw).into_owned());
-    anyhow!("エージェントがステータス {} を返しました: {}", status, message)
+    anyhow!(
+        "エージェントがステータス {} を返しました: {}",
+        status,
+        message
+    )
 }
 
 /// S3 マルチパートへの暗号化済みバイト列の流し込み。
@@ -1447,10 +1458,7 @@ impl<'a> MultipartWriter<'a> {
                     {
                         Ok(etag) => self.parts.push((number, etag)),
                         Err(err) => {
-                            let _ = self
-                                .s3
-                                .abort_multipart_upload(&self.key, &upload_id)
-                                .await;
+                            let _ = self.s3.abort_multipart_upload(&self.key, &upload_id).await;
                             return Err(err);
                         }
                     }
@@ -1462,10 +1470,7 @@ impl<'a> MultipartWriter<'a> {
                 {
                     Ok(()) => Ok(()),
                     Err(err) => {
-                        let _ = self
-                            .s3
-                            .abort_multipart_upload(&self.key, &upload_id)
-                            .await;
+                        let _ = self.s3.abort_multipart_upload(&self.key, &upload_id).await;
                         Err(err)
                     }
                 }
@@ -1567,8 +1572,7 @@ fn find_wrapped_key(bundle: &KeyStoreBundle, volume_name: &str, key_id: &str) ->
         .key_store_text
         .as_deref()
         .context("その世代の鍵ストアにボリューム鍵が含まれていません")?;
-    let file: serde_json::Value =
-        serde_json::from_str(text).context("鍵ストアの形式が不正です")?;
+    let file: serde_json::Value = serde_json::from_str(text).context("鍵ストアの形式が不正です")?;
     let entry = file
         .get("keys")
         .and_then(|keys| keys.get(key_id))
@@ -1611,7 +1615,8 @@ fn write_file_600(path: &Path, bytes: &[u8]) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("ディレクトリを作れません: {}", parent.display()))?;
     }
-    std::fs::write(path, bytes).with_context(|| format!("ファイルへ書けません: {}", path.display()))?;
+    std::fs::write(path, bytes)
+        .with_context(|| format!("ファイルへ書けません: {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("パーミッションを設定できません: {}", path.display()))?;
     Ok(())
@@ -1754,14 +1759,19 @@ mod tests {
     #[test]
     fn encrypt_decrypt_roundtrip() -> Result<()> {
         let key = test_key();
-        let plain: Vec<u8> = (0..(CHUNK_PLAIN_BYTES + 123)).map(|i| (i % 251) as u8).collect();
+        let plain: Vec<u8> = (0..(CHUNK_PLAIN_BYTES + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
         let enc = encrypt_bytes(&key, "run1", "ledger", &plain)?;
         assert_eq!(enc.len() as u64, encrypted_len(plain.len() as u64));
         let back = decrypt_bytes(&key, "run1", "ledger", &enc, plain.len())?;
         assert_eq!(back, plain);
         // 空も往復する。
         let enc_empty = encrypt_bytes(&key, "run1", "ledger", &[])?;
-        assert_eq!(decrypt_bytes(&key, "run1", "ledger", &enc_empty, 0)?, Vec::<u8>::new());
+        assert_eq!(
+            decrypt_bytes(&key, "run1", "ledger", &enc_empty, 0)?,
+            Vec::<u8>::new()
+        );
         Ok(())
     }
 
