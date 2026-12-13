@@ -4595,12 +4595,23 @@ impl ShardManager {
                 );
             }
         }
+        // 残骸掃除で消えたコピーを保持一覧からも除き、判断
+        // 材料を実態へ寄せる（リバランスへ渡す前に、この
+        // サイクルの材料である held 自体へ反映する。以前は
+        // リバランス側で保持一覧の全体コピーを作って除いて
+        // いたが、31 万チャンク級ではコピー自体が大きな量に
+        // なるため、第13.6節のメモリ切り分けで改めた）。
+        for del in &plan.deletes {
+            if let Some(map) = held.get_mut(&del.node) {
+                map.remove(&(del.file_id, del.index));
+            }
+        }
         // リバランス（設計 §6.3）：修復で実態が揃った後に、
         // プール使用率の開きを縮めるコピー移動を行う。判断は
         // shardplace の純粋計算、実行はここ（移動の順序と
         // 前提確認は prepare_rebalance_move と
         // apply_rebalance_switches が担う）。
-        self.rebalance_distributed(runtime, dist, &chunks, &held, &plan)
+        self.rebalance_distributed(runtime, dist, &chunks, &held)
             .await;
         // マニフェストの写しを保持ノードへ配る（ハッシュが違う
         // ノードだけ。複製同期と同じ順序で最後に行う）。
@@ -4632,38 +4643,75 @@ impl ShardManager {
     /// 縮めるコピー移動を計画・実行する。
     ///
     /// 判断材料の保持一覧は、修復の残骸掃除で消えたコピーを
-    /// 写しからも除いてから渡す（判断材料を実態へ寄せる。
-    /// 第10節の欠陥は、判断中に一覧を更新しないことが原因
-    /// だった）。移動は直列に実行するため、同時に動く移動は
-    /// 常に 1 件で、決定7の上限（最大 2 件）の内側に収まる。
-    /// 1 サイクル分の上限を設け、残りは次のサイクルで計画し
-    /// 直す（材料が新しい状態で判断し直すためでもある）。
+    /// 呼び出し側（`sync_distributed`）が除いてから渡す
+    /// （判断材料を実態へ寄せる。第10節の欠陥は、判断中に
+    /// 一覧を更新しないことが原因だった）。移動は直列に
+    /// 実行するため、同時に動く移動は常に 1 件で、決定7の
+    /// 上限（最大 2 件）の内側に収まる。1 サイクル分の上限を
+    /// 設け、残りは次のサイクルで計画し直す（材料が新しい
+    /// 状態で判断し直すためでもある）。
     async fn rebalance_distributed(
         &self,
         runtime: &Arc<ShardRuntime>,
         dist: &Arc<DistributedState>,
         chunks: &[(u64, u64, u64, String, u64)],
         held: &HashMap<String, HashMap<(u64, u64), String>>,
-        repair_plan: &crate::shardplace::SyncPlan,
     ) {
-        const MAX_MOVES_PER_CYCLE: usize = 128;
-        let mut held_now = held.clone();
-        for del in &repair_plan.deletes {
-            if let Some(map) = held_now.get_mut(&del.node) {
-                map.remove(&(del.file_id, del.index));
-            }
-        }
+        // 1 サイクル分の移動上限（実行側のバッチ量。計画の
+        // 意味＝発動・収束・除外ライン・移動順序の保証は
+        // plan_rebalance 側にあり、この値は変えない）。
+        // 31 万チャンク級の寄せ替え完走にはサイクル数が
+        // 現実的でなくなるため 128 から引き上げた（第14節）。
+        // 前提確認は準備段と適用段で移動ごとに掛かり、
+        // 実体の同時保持は準備段の窓（128 件）で従来量に
+        // 抑えてある。
+        const MAX_MOVES_PER_CYCLE: usize = 1024;
         let plan = {
             let placement = dist.placement.lock().unwrap();
             crate::shardplace::plan_rebalance(
                 &placement,
                 chunks,
-                &held_now,
+                held,
                 MAX_MOVES_PER_CYCLE,
             )
         };
         if plan.moves.is_empty() {
+            // 計画が空で、発動済みだった場合の後始末：開きが
+            // 判定できている（材料不足でない）なら、収束
+            // ライン以内に収まったか、開きを縮める移動が
+            // もう無い形であり、発動状態を解いて配置記録へ
+            // 残す。材料不足で開きが分からない場合は、状態
+            // を保って次のサイクルで判断し直す。
+            let was_active = {
+                let placement = dist.placement.lock().unwrap();
+                placement.rebalance_active
+            };
+            if was_active && plan.spread_before.is_some() {
+                {
+                    let mut placement = dist.placement.lock().unwrap();
+                    placement.rebalance_active = false;
+                }
+                if let Err(e) = dist.persist() {
+                    eprintln!(
+                        "分散リバランス: 発動状態の解除の保存に失敗（{}）: {e:#}",
+                        runtime.name
+                    );
+                } else {
+                    eprintln!(
+                        "分散リバランス: 寄せ替えを終えます（{}、開き {:.1} ポイント）",
+                        runtime.name,
+                        plan.spread_before.unwrap_or(0.0) * 100.0
+                    );
+                }
+            }
             return;
+        }
+        // 動き始めたら発動状態を配置記録に残す（収束まで
+        // サイクルをまたいで続けるため。切替の一括保存と
+        // 一緒に永続化される）。
+        {
+            let mut placement = dist.placement.lock().unwrap();
+            placement.rebalance_active = true;
         }
         eprintln!(
             "分散リバランス: {} 件の移動を計画（{}、開き {:.1} ポイント、目標使用率 {:.1}%）",
@@ -4686,6 +4734,10 @@ impl ShardManager {
             .prepare_rebalance_moves(runtime, dist, &holders, &base, &plan.moves)
             .await;
         if prepared.is_empty() {
+            // 切替まで進まなかったため、発動状態だけでも
+            // 配置記録へ残す（失敗してもメモリ上の状態は
+            // 保たれるため、致命的ではない）。
+            let _ = dist.persist();
             return;
         }
         // 段2：記録の切替をまとめて適用し、配置記録を 1 回だけ
@@ -4765,7 +4817,37 @@ impl ShardManager {
     ///
     /// 戻り値：準備ができた移動（前提が変わった移動・材料が
     /// 揃わなかった移動・照合に失敗した移動は含まない）。
+    ///
+    /// 材料（移動元の実体）は窓ごとに抱える（1 窓＝128 件
+    /// まで）。1 サイクルの移動上限を引き上げても、実体の
+    /// 同時保持が従来（上限 128 件時代）の量を超えないよう
+    /// にするため（第13.6節のメモリ切り分けへの配慮）。
+    /// 窓を分けても、この段が配置記録と旧コピーに触らない
+    /// ことに変わりはない（前提確認は窓ごとに掛かる分、
+    /// むしろ新しい状態で見直す）。
     async fn prepare_rebalance_moves(
+        &self,
+        runtime: &Arc<ShardRuntime>,
+        dist: &Arc<DistributedState>,
+        holders: &[ShardPeer],
+        base: &str,
+        moves: &[crate::shardplace::PlannedMove],
+    ) -> Vec<crate::shardplace::PlannedMove> {
+        const PREPARE_WINDOW: usize = 128;
+        let mut prepared = Vec::new();
+        for window in moves.chunks(PREPARE_WINDOW) {
+            prepared.extend(
+                self.prepare_rebalance_window(runtime, dist, holders, base, window)
+                    .await,
+            );
+        }
+        prepared
+    }
+
+    /// 準備段の 1 窓分（前提確認→出所ごとにまとめて取得→
+    /// 宛先ごとにまとめて配送→宛先ごとにまとめて読み戻し
+    /// 照合）。
+    async fn prepare_rebalance_window(
         &self,
         runtime: &Arc<ShardRuntime>,
         dist: &Arc<DistributedState>,

@@ -57,6 +57,14 @@ pub struct PlacementFile {
     /// チャンクごとの配置（キーは [`chunk_key`]）。
     #[serde(default)]
     pub chunks: BTreeMap<String, PlacementEntry>,
+    /// リバランスが発動済みかどうか（設計 §6.3・§13.1
+    /// 決定6：発動ラインを超えて動き始めたら、収束ラインへ
+    /// 収まるまで続ける）。実行側は 1 サイクル分の移動上限で
+    /// 計画を区切るため、発動状態は配置記録に残してサイクル
+    /// をまたぐ（第14節）。古い配置記録には無いので、読み
+    /// 込み時は未発動（false）として扱う。
+    #[serde(default)]
+    pub rebalance_active: bool,
 }
 
 /// 配置記録のキー（`<ファイルID>/<番号>`）。
@@ -72,6 +80,7 @@ impl PlacementFile {
             copy_count,
             node_states,
             chunks: BTreeMap::new(),
+            rebalance_active: false,
         }
     }
 
@@ -257,10 +266,11 @@ pub fn plan_alignment_and_cleanup(
     held: &HashMap<String, HashMap<(u64, u64), String>>,
 ) -> SyncPlan {
     let copy_count = placement.copy_count as usize;
-    let manifest_set: std::collections::HashSet<(u64, u64)> =
-        chunks.iter().map(|c| (c.0, c.1)).collect();
-    let manifest_hash_of: HashMap<(u64, u64), &str> =
-        chunks.iter().map(|c| ((c.0, c.1), c.3.as_str())).collect();
+    // マニフェストの材料（所属・版・ハッシュ・大きさ）は
+    // 1 つの表にまとめる。以前は所属集合・ハッシュ表・
+    // メタ表を別々に全件分作っており、31 万チャンク級では
+    // 表の写しだけでサイクルのピークを押し上げた
+    // （ROLLOUT.md 第13.6節のメモリ切り分け）。
     let chunk_meta: HashMap<(u64, u64), (u64, &str, u64)> = chunks
         .iter()
         .map(|c| ((c.0, c.1), (c.2, c.3.as_str(), c.4)))
@@ -283,12 +293,17 @@ pub fn plan_alignment_and_cleanup(
             .map(|peer| peer.name.clone())
             .collect()
     };
-    // 作業用の目標集合（配置記録の写し。判断の途中で更新する）。
-    let mut working: HashMap<String, Vec<String>> = placement
-        .chunks
-        .iter()
-        .map(|(key, entry)| (key.clone(), entry.nodes.clone()))
-        .collect();
+    // 作業用の目標集合は、配置記録の全体コピーではなく差分
+    // だけを持つ（判断の途中で変わったエントリだけを上書き
+    // として記録し、読み取りは差分→配置記録の順で引く）。
+    // 全体コピーは 31 万チャンク級で大きな量になっていた
+    // （同上）。
+    let mut working: HashMap<String, Vec<String>> = HashMap::new();
+    let target_of = |diff: &HashMap<String, Vec<String>>, key: &str| -> Option<Vec<String>> {
+        diff.get(key)
+            .cloned()
+            .or_else(|| placement.chunks.get(key).map(|entry| entry.nodes.clone()))
+    };
     // 登録・差し替えの蓄積（同じキーへの再登録は後勝ち）。
     let mut upsert_nodes: HashMap<String, (Vec<String>, bool)> = HashMap::new();
     let mut upsert_order: Vec<String> = Vec::new();
@@ -303,7 +318,7 @@ pub fn plan_alignment_and_cleanup(
         if good.is_empty() {
             continue;
         }
-        let (current, created) = match working.get(&key).cloned() {
+        let (current, created) = match target_of(&working, &key) {
             Some(nodes) => (nodes, false),
             None => (Vec::new(), true),
         };
@@ -331,13 +346,17 @@ pub fn plan_alignment_and_cleanup(
     // 残骸掃除の対象を決める。マニフェストに無い実体と、配置
     // 記録の目標集合に無い余分なコピーが対象。ただし「唯一の
     // 良いコピー」は消さず、配置記録へ取り込む（データを守る）。
-    // 削除を計画したコピーは、その場で作業用の保持一覧からも
-    // 除く。同じ判断の中で「他に良いコピーがある」と数え続け
-    // ると、最後の 1 つまで消す計画になりうるため（同上）。
-    let mut held_now = held.clone();
+    // 削除を計画したコピーは、その場で数え上げからも除く。
+    // 同じ判断の中で「他に良いコピーがある」と数え続けると、
+    // 最後の 1 つまで消す計画になりうるため（同上）。以前は
+    // 保持一覧の全体コピーを作ってそこから消していたが、
+    // コピー自体が 31 万チャンク級で大きな量になるため、
+    // 消した分だけを差分（deleted）として持つ形に替えた。
+    let mut deleted: std::collections::HashSet<(&str, (u64, u64))> =
+        std::collections::HashSet::new();
     let mut plan = SyncPlan::default();
     for peer in &placement.holders {
-        let Some(map) = held.get(&peer.name).cloned() else {
+        let Some(map) = held.get(&peer.name) else {
             continue;
         };
         let mut keys: Vec<(u64, u64)> = map.keys().copied().collect();
@@ -346,7 +365,7 @@ pub fn plan_alignment_and_cleanup(
             let held_hash = &map[&key];
             let skey = chunk_key(key.0, key.1);
             let mut planned: Option<CleanupReason> = None;
-            if !manifest_set.contains(&key) {
+            if !chunk_meta.contains_key(&key) {
                 if live_files.contains(&key.0) {
                     // 生きているファイルの未前進チャンクは
                     // 残骸と区別がつかないため消さない。
@@ -354,18 +373,33 @@ pub fn plan_alignment_and_cleanup(
                 }
                 planned = Some(CleanupReason::NotInManifest);
             } else {
-                let entry_nodes = working.get(&skey).cloned().unwrap_or_default();
+                let entry_nodes = target_of(&working, &skey).unwrap_or_default();
                 if entry_nodes.contains(&peer.name) {
                     continue;
                 }
-                if manifest_hash_of.get(&key) == Some(&held_hash.as_str()) {
+                if chunk_meta.get(&key).map(|meta| meta.1) == Some(held_hash.as_str()) {
                     // 目標外の良いコピー：他に良いコピーがあれば
                     // 残骸、無ければ唯一のコピーとして配置記録へ
-                    // 取り込む。
-                    let others = good_nodes(&held_now, key, held_hash);
+                    // 取り込む。他の数え上げでは、削除を計画済み
+                    // のコピー（deleted）を数えない。
+                    let others: Vec<String> = placement
+                        .holders
+                        .iter()
+                        .filter(|holder| {
+                            !deleted.contains(&(holder.name.as_str(), key))
+                                && held
+                                    .get(&holder.name)
+                                    .and_then(|map| map.get(&key))
+                                    .map(|h| h == held_hash)
+                                    .unwrap_or(false)
+                        })
+                        .map(|holder| holder.name.clone())
+                        .collect();
                     if others.len() > 1 {
                         planned = Some(CleanupReason::ExtraGoodCopy);
-                    } else if working.contains_key(&skey) {
+                    } else if working.contains_key(&skey)
+                        || placement.chunks.contains_key(&skey)
+                    {
                         let mut nodes = entry_nodes.clone();
                         nodes.push(peer.name.clone());
                         working.insert(skey.clone(), nodes.clone());
@@ -387,9 +421,7 @@ pub fn plan_alignment_and_cleanup(
                     index: key.1,
                     reason,
                 });
-                if let Some(node_map) = held_now.get_mut(&peer.name) {
-                    node_map.remove(&key);
-                }
+                deleted.insert((peer.name.as_str(), key));
             }
         }
     }
@@ -464,6 +496,9 @@ pub struct RebalancePlan {
 ///   動かさない。動き始めたら、収束ライン
 ///   （[`REBALANCE_CONVERGED_SPREAD`]）以内に収まるか、この
 ///   ボリュームのチャンクで開きを縮める移動が無くなるまで。
+///   「動き始めた」状態は配置記録の
+///   [`PlacementFile::rebalance_active`] が持ち、実行側の
+///   サイクル区切りをまたいで保たれる（第14節）。
 /// - 移動元は目標使用率より上にあるノードのうち最も上のもの、
 ///   移動先は目標より下にあり、受け取っても移動元の使用率を
 ///   超えないノードのうち、受け取り後の使用率が最も低いもの。
@@ -548,43 +583,104 @@ pub fn plan_rebalance(
         max - min
     };
     plan.spread_before = Some(spread(&pool_held));
-    if plan.spread_before.unwrap_or(0.0) <= REBALANCE_TRIGGER_SPREAD {
+    // 発動ラインは「まだ動き始めていない」場合の門番。
+    // 発動済み（配置記録の rebalance_active）なら、収束
+    // ラインまで続ける（設計 §6.3：動き始めたら収束まで。
+    // 実行側がサイクル単位の上限で計画を区切るため、発動
+    // 状態は配置記録に残してサイクルをまたぐ。第14節）。
+    let gate = if placement.rebalance_active {
+        REBALANCE_CONVERGED_SPREAD
+    } else {
+        REBALANCE_TRIGGER_SPREAD
+    };
+    if plan.spread_before.unwrap_or(0.0) <= gate {
         return plan;
     }
-    // 作業用の目標集合（配置記録の写し）と、良いコピーの所在。
-    let mut entries: HashMap<String, Vec<String>> = placement
-        .chunks
-        .iter()
-        .map(|(key, entry)| (key.clone(), entry.nodes.clone()))
-        .collect();
-    let manifest_hash_of: HashMap<(u64, u64), &str> =
-        chunks.iter().map(|c| ((c.0, c.1), c.3.as_str())).collect();
+    // 作業用の目標集合と良いコピーの所在は、どちらも差分
+    // だけを持つ（移動したチャンク分だけを上書きとして記録
+    // し、それ以外は配置記録・保持一覧からその場で引く）。
+    // 以前は配置記録の全体コピーと全チャンク分の良いコピー
+    // 表を作っており、31 万チャンク級ではそれだけでサイクル
+    // のピークを押し上げた（第13.6節のメモリ切り分け）。
+    // マニフェストの材料（ハッシュ・大きさ）も 1 つの表に
+    // まとめる。
     let chunk_meta: HashMap<(u64, u64), (&str, u64)> = chunks
         .iter()
         .map(|c| ((c.0, c.1), (c.3.as_str(), c.4)))
         .collect();
-    let mut good: HashMap<(u64, u64), Vec<String>> = HashMap::new();
-    for (file_id, index, _, hash, _) in chunks {
-        let key = (*file_id, *index);
+    let mut moved_entries: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut moved_good: HashMap<(u64, u64), Vec<String>> = HashMap::new();
+    let holder_names: Vec<String> = placement
+        .holders
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
+    // 候補の走査順（大きさ降順、同点はキー昇順）は計画の間
+    // 変わらないため、配置記録のキーで 1 回だけ並べる。
+    // 以前は移動のたびに候補一覧を作り直して並べ替えており、
+    // 移動回数分の全件走査と並べ替えが走っていた。適格性
+    // （目標集合に移動元を含むか・移動元に良いコピーがある
+    // か）は走査の時点で差分込みの現在値で判定するため、
+    // 試す候補の順序と結果は作り直しと同じになる。
+    let mut scan_order: Vec<(&str, (u64, u64))> = placement
+        .chunks
+        .keys()
+        .filter_map(|key| {
+            let id = parse_chunk_key(key);
+            chunk_meta.get(&id).map(|_| (key.as_str(), id))
+        })
+        .collect();
+    scan_order.sort_by(|a, b| {
+        chunk_meta[&b.1]
+            .1
+            .cmp(&chunk_meta[&a.1].1)
+            .then_with(|| a.0.cmp(b.0))
+    });
+    // 現在の目標集合（差分→配置記録の順で引く）。
+    let entry_nodes_of = |moved: &HashMap<&str, Vec<String>>, key: &str| -> Vec<String> {
+        moved
+            .get(key)
+            .cloned()
+            .or_else(|| placement.chunks.get(key).map(|entry| entry.nodes.clone()))
+            .unwrap_or_default()
+    };
+    // 移動元に良いコピーがあるか（差分があれば差分で、
+    // 無ければ保持一覧からその場で引く）。
+    let good_contains = |moved_good: &HashMap<(u64, u64), Vec<String>>,
+                         id: (u64, u64),
+                         hash: &str,
+                         node: &str|
+     -> bool {
+        if let Some(nodes) = moved_good.get(&id) {
+            return nodes.iter().any(|n| n == node);
+        }
+        held.get(node)
+            .and_then(|map| map.get(&id))
+            .map(|h| h == hash)
+            .unwrap_or(false)
+    };
+    // 現在の良いコピーの所在（移動の反映用）。
+    let good_of = |moved_good: &HashMap<(u64, u64), Vec<String>>,
+                   id: (u64, u64),
+                   hash: &str|
+     -> Vec<String> {
+        if let Some(nodes) = moved_good.get(&id) {
+            return nodes.clone();
+        }
         let mut nodes: Vec<String> = placement
             .holders
             .iter()
             .filter(|peer| {
                 held.get(&peer.name)
-                    .and_then(|map| map.get(&key))
+                    .and_then(|map| map.get(&id))
                     .map(|h| h == hash)
                     .unwrap_or(false)
             })
             .map(|peer| peer.name.clone())
             .collect();
         nodes.sort();
-        good.insert(key, nodes);
-    }
-    let holder_names: Vec<String> = placement
-        .holders
-        .iter()
-        .map(|p| p.name.clone())
-        .collect();
+        nodes
+    };
     while plan.moves.len() < max_moves {
         // 収束ラインに届いたら、それ以上は動かさない（決定6の
         // 完了条件）。発動直後（移動 0 件）は発動ラインで
@@ -609,29 +705,21 @@ pub fn plan_rebalance(
         'source: for source in &sources {
             let source_usage = usage(&pool_held, source);
             // この移動元から動かせるチャンク（目標集合に移動元を
-            // 含み、移動元に良いコピーが実在するもの）。
-            // 大きい順（同点はキー順）で決定的に選ぶ。
-            let mut candidates: Vec<(String, (u64, u64), u64)> = entries
-                .iter()
-                .filter(|(_, nodes)| nodes.iter().any(|n| n == source))
-                .filter(|(key, _)| {
-                    let id = parse_chunk_key(key);
-                    // マニフェストに無いチャンクは対象外（配置記録
-                    // だけに残った古いエントリを動かさない）。
-                    chunk_meta.contains_key(&id)
-                        && good
-                            .get(&id)
-                            .map(|nodes| nodes.iter().any(|n| n == source))
-                            .unwrap_or(false)
-                })
-                .map(|(key, _)| {
-                    let id = parse_chunk_key(key);
-                    (key.clone(), id, chunk_meta[&id].1)
-                })
-                .collect();
-            candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-            for (key, id, size) in candidates {
-                let entry_nodes = entries.get(&key).cloned().unwrap_or_default();
+            // 含み、移動元に良いコピーが実在するもの）を、
+            // 大きい順（同点はキー順）で決定的に選ぶ。走査順は
+            // 計画の前に並べた scan_order で、適格性はその時点
+            // の差分込みの現在値で判定する（マニフェストに無い
+            // チャンクは scan_order の時点で除いてある。配置
+            // 記録だけに残った古いエントリを動かさないため）。
+            for &(key, id) in &scan_order {
+                let (hash, size) = chunk_meta[&id];
+                let entry_nodes = entry_nodes_of(&moved_entries, key);
+                if !entry_nodes.iter().any(|n| n == source) {
+                    continue;
+                }
+                if !good_contains(&moved_good, id, hash, source) {
+                    continue;
+                }
                 // 移動先候補：このチャンクのコピーをまだ持たず、
                 // 目標より下にあり、受け取り後のプール使用率が
                 // 移動元の現在値を超えず、除外ライン（実効空き・
@@ -676,14 +764,15 @@ pub fn plan_rebalance(
                 let Some(dest) = dests.into_iter().next() else {
                     continue;
                 };
-                // 移動を計画し、作業用の状態へその場で反映する。
+                // 移動を計画し、作業用の状態へその場で反映する
+                // （差分へ上書きとして記録する）。
                 plan.moves.push(PlannedMove {
-                    key: key.clone(),
+                    key: key.to_string(),
                     file_id: id.0,
                     index: id.1,
                     from: source.clone(),
                     to: dest.clone(),
-                    hash: manifest_hash_of[&id].to_string(),
+                    hash: hash.to_string(),
                     size_bytes: size,
                 });
                 *pool_held.get_mut(source).unwrap() -= size;
@@ -692,17 +781,17 @@ pub fn plan_rebalance(
                 *eff_free.get_mut(&dest).unwrap() -= size;
                 *disk_free.get_mut(source).unwrap() += size;
                 *disk_free.get_mut(&dest).unwrap() -= size;
-                if let Some(nodes) = entries.get_mut(&key) {
-                    for node in nodes.iter_mut() {
-                        if node == source {
-                            *node = dest.clone();
-                        }
+                let mut nodes = entry_nodes;
+                for node in nodes.iter_mut() {
+                    if node == source {
+                        *node = dest.clone();
                     }
                 }
-                if let Some(nodes) = good.get_mut(&id) {
-                    nodes.retain(|n| n != source);
-                    nodes.push(dest.clone());
-                }
+                moved_entries.insert(key, nodes);
+                let mut good_nodes_now = good_of(&moved_good, id, hash);
+                good_nodes_now.retain(|n| n != source);
+                good_nodes_now.push(dest.clone());
+                moved_good.insert(id, good_nodes_now);
                 progressed = true;
                 break 'source;
             }
@@ -1221,6 +1310,98 @@ mod tests {
         let dests: Vec<&str> = plan.moves.iter().map(|m| m.to.as_str()).collect();
         assert_eq!(dests, vec!["b", "c", "d"]);
         apply_moves_simulated(&placement, &plan);
+    }
+
+    /// 候補は大きい順（同点はキー順）に試すはず。走査順を
+    /// 事前に並べる形へ替えた際に、並びが小さい順へ反転して
+    /// 小さいチャンクばかり動く実機の誤りがあったため、
+    /// サイズの違うチャンクで移動順そのものを固定する
+    /// （第14節）。
+    #[test]
+    fn rebalance_tries_largest_chunks_first() {
+        let states = vec![
+            pool_state("a", 100 * GIB, 80 * GIB, 20 * GIB),
+            pool_state("b", 100 * GIB, 100 * GIB, 0),
+            pool_state("c", 100 * GIB, 100 * GIB, 0),
+            pool_state("d", 100 * GIB, 100 * GIB, 0),
+        ];
+        // チャンクは収束帯より小さく置く。帯より大きい
+        // チャンクは、置いた先が必ず移動元になる往復が
+        // 計画内に生じる（従来実装でも同じ計画になる既存の
+        // 性質で、本テストの対象ではない）。
+        let spec = vec![
+            (1, 0, 1 * GIB, vec!["a"]),
+            (1, 1, 2 * GIB, vec!["a"]),
+            (1, 2, 3 * GIB, vec!["a"]),
+        ];
+        let (placement, chunks, held) = rebalance_fixture(states, 1, spec);
+        let plan = plan_rebalance(&placement, &chunks, &held, 128);
+        let order: Vec<&str> = plan.moves.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(
+            order,
+            vec![
+                chunk_key(1, 2).as_str(),
+                chunk_key(1, 1).as_str(),
+                chunk_key(1, 0).as_str()
+            ],
+            "大きい順に動くはず: {:?}",
+            plan.moves
+        );
+        // 上限 1 件なら、最大のチャンクだけが選ばれるはず。
+        let plan = plan_rebalance(&placement, &chunks, &held, 1);
+        assert_eq!(plan.moves.len(), 1);
+        assert_eq!(plan.moves[0].key, chunk_key(1, 2));
+        apply_moves_simulated(&placement, &plan);
+    }
+
+    /// 発動済みなら、開きが発動ライン以下でも収束ライン
+    /// まで続けるはず（設計 §6.3：動き始めたら収束まで。
+    /// 実行側がサイクル上限で区切るため、発動状態は配置
+    /// 記録が持つ。第14節：実機で開き 8.4 ポイントまで
+    /// 寄った後に再計画が止まり、収束へ届かなかった）。
+    #[test]
+    fn rebalance_continues_below_trigger_once_active() {
+        // a 13%、他 5%（目標 7%、開き 8 ポイント）。
+        let states = vec![
+            pool_state("a", 100 * GIB, 87 * GIB, 13 * GIB),
+            pool_state("b", 100 * GIB, 95 * GIB, 5 * GIB),
+            pool_state("c", 100 * GIB, 95 * GIB, 5 * GIB),
+            pool_state("d", 100 * GIB, 95 * GIB, 5 * GIB),
+        ];
+        let spec = vec![
+            (1, 0, 2 * GIB, vec!["a"]),
+            (1, 1, 2 * GIB, vec!["a"]),
+        ];
+        let (mut placement, chunks, held) = rebalance_fixture(states, 1, spec);
+        // 未発動では、発動ライン以下なので動かさないはず。
+        let plan = plan_rebalance(&placement, &chunks, &held, 128);
+        assert!(plan.moves.is_empty());
+        // 発動済みなら、収束（開き 4 ポイント）まで続ける
+        // はず：2 件動けば a 9%・b/c 7%・d 5% で収束する。
+        placement.rebalance_active = true;
+        let plan = plan_rebalance(&placement, &chunks, &held, 128);
+        assert_eq!(plan.moves.len(), 2, "計画: {:?}", plan.moves);
+        assert!(plan.moves.iter().all(|m| m.from == "a"));
+        apply_moves_simulated(&placement, &plan);
+    }
+
+    /// 発動済みでも、収束ライン以内なら動かさないはず。
+    #[test]
+    fn rebalance_active_stops_when_converged() {
+        // a 9%、他 5%（開き 4 ポイント＝収束ライン以内）。
+        let states = vec![
+            pool_state("a", 100 * GIB, 91 * GIB, 9 * GIB),
+            pool_state("b", 100 * GIB, 95 * GIB, 5 * GIB),
+            pool_state("c", 100 * GIB, 95 * GIB, 5 * GIB),
+            pool_state("d", 100 * GIB, 95 * GIB, 5 * GIB),
+        ];
+        let spec = vec![(1, 0, 2 * GIB, vec!["a"])];
+        let (mut placement, chunks, held) = rebalance_fixture(states, 1, spec);
+        placement.rebalance_active = true;
+        let plan = plan_rebalance(&placement, &chunks, &held, 128);
+        assert!(plan.moves.is_empty());
+        let spread = plan.spread_before.expect("開きは判定できるはず");
+        assert!((spread - 0.04).abs() < 0.001, "開きは 4 ポイントのはず: {spread}");
     }
 
     /// 開きが発動ライン（10 ポイント）以内なら動かさないはず。
