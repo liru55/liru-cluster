@@ -92,9 +92,11 @@ fn read_range(path: &std::path::Path, offset: u64, len: u64) -> Result<Vec<u8>> 
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path)
         .with_context(|| format!("ファイルを開けません: {}", path.display()))?;
-    file.seek(SeekFrom::Start(offset)).context("WAL の読み取り位置を移せません")?;
+    file.seek(SeekFrom::Start(offset))
+        .context("WAL の読み取り位置を移せません")?;
     let mut buf = vec![0u8; len as usize];
-    file.read_exact(&mut buf).context("WAL の読み取りに失敗しました")?;
+    file.read_exact(&mut buf)
+        .context("WAL の読み取りに失敗しました")?;
     Ok(buf)
 }
 
@@ -173,8 +175,8 @@ impl Shipper {
                     offset,
                     data_b64: BASE64.encode(&data),
                 };
-                let status = post_to_slave(client_tls, config, "/api/replication/wal", &chunk)
-                    .await?;
+                let status =
+                    post_to_slave(client_tls, config, "/api/replication/wal", &chunk).await?;
                 match status {
                     200 => {
                         self.shipped_offset = offset + len;
@@ -198,8 +200,8 @@ impl Shipper {
                 let (db_bytes, keys) = {
                     let mut guard = ledger.lock().expect("台帳ロックが壊れています");
                     guard.checkpoint_truncate()?;
-                    let db_bytes = std::fs::read(config.ledger_path())
-                        .context("台帳ファイルを読めません")?;
+                    let db_bytes =
+                        std::fs::read(config.ledger_path()).context("台帳ファイルを読めません")?;
                     let keys = KeyBundle {
                         ca_cert_pem: std::fs::read_to_string(config.ca_cert_path())
                             .context("CA 証明書を読めません")?,
@@ -210,8 +212,8 @@ impl Shipper {
                 };
                 // 鍵→スナップショットの順で送る。どちらも冪等で、
                 // 途中で失敗したら次回まとめて送り直す。
-                let status = post_to_slave(client_tls, config, "/api/replication/keys", &keys)
-                    .await?;
+                let status =
+                    post_to_slave(client_tls, config, "/api/replication/keys", &keys).await?;
                 if status != 200 {
                     return Err(anyhow::anyhow!(
                         "スレーブが鍵複製にステータス {} を返しました",
@@ -222,13 +224,9 @@ impl Shipper {
                     generation,
                     data_b64: BASE64.encode(&db_bytes),
                 };
-                let status = post_to_slave(
-                    client_tls,
-                    config,
-                    "/api/replication/snapshot",
-                    &snapshot,
-                )
-                .await?;
+                let status =
+                    post_to_slave(client_tls, config, "/api/replication/snapshot", &snapshot)
+                        .await?;
                 if status != 200 {
                     return Err(anyhow::anyhow!(
                         "スレーブがスナップショットにステータス {} を返しました",
@@ -263,8 +261,8 @@ impl Shipper {
         if self.shipped_keystore_json.as_deref() == Some(json.as_str()) {
             return Ok(());
         }
-        let status = post_to_slave(client_tls, config, "/api/replication/keystore", &bundle)
-            .await?;
+        let status =
+            post_to_slave(client_tls, config, "/api/replication/keystore", &bundle).await?;
         if status != 200 {
             return Err(anyhow::anyhow!(
                 "スレーブが鍵束配送にステータス {} を返しました",
@@ -293,16 +291,10 @@ async fn post_to_slave<T: Serialize>(
     // スレーブのサーバ証明書は CN / SAN が `liru-controller` と自 IP で
     // 発行される（マスター自身の証明書と同じ決め）。検証名はそちらに合わせる。
     let port = config.slave_port.unwrap_or(47620);
-    let (status, _body) = http::post_json(
-        client_tls.clone(),
-        ip,
-        port,
-        CONTROLLER_NAME,
-        path,
-        body,
-    )
-    .await
-    .context("スレーブへ届きません")?;
+    let (status, _body) =
+        http::post_json(client_tls.clone(), ip, port, CONTROLLER_NAME, path, body)
+            .await
+            .context("スレーブへ届きません")?;
     Ok(status)
 }
 
@@ -429,7 +421,8 @@ impl ReplicaStore {
             .append(true)
             .open(&wal_path)
             .with_context(|| format!("複製 WAL を開けません: {}", wal_path.display()))?;
-        file.write_all(data).context("複製 WAL への追記に失敗しました")?;
+        file.write_all(data)
+            .context("複製 WAL への追記に失敗しました")?;
         file.sync_all().context("複製 WAL の同期に失敗しました")?;
         state.wal_len += data.len() as u64;
         self.persist(&state)?;
@@ -463,10 +456,10 @@ impl ReplicaStore {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp_dir: PathBuf = self
-            .config
-            .state_dir
-            .join(format!("replica-read-{}-{}", std::process::id(), stamp));
+        let tmp_dir: PathBuf =
+            self.config
+                .state_dir
+                .join(format!("replica-read-{}-{}", std::process::id(), stamp));
         std::fs::create_dir_all(&tmp_dir).context("読み取り用コピー先を作れません")?;
         let result = (|| {
             std::fs::copy(self.config.ledger_path(), tmp_dir.join("ledger.db"))
@@ -490,7 +483,10 @@ impl ReplicaStore {
 
     /// 現在の複製世代を返す（状態表示用）。
     pub fn generation(&self) -> u64 {
-        self.inner.lock().expect("複製ロックが壊れています").generation
+        self.inner
+            .lock()
+            .expect("複製ロックが壊れています")
+            .generation
     }
 }
 
@@ -598,6 +594,7 @@ mod tests {
             agent_port: 47610,
             volumes: vec![],
             shard_volumes: vec![],
+            boot_id: String::new(),
         }
     }
 

@@ -21,3 +21,5 @@ libc.workspace = true
 chacha20poly1305.workspace = true
 fuser.workspace = true
 sha2.workspace = true
+# チャンク索引 DB（ノード側 SQLite）。コントローラ台帳と同じ版・同じ同梱方式。
+rusqlite = { version = "0.31", features = ["bundled"] }

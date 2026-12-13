@@ -12,12 +12,13 @@ use anyhow::{Context, Result};
 use liru_cluster_common::timeutil::now_rfc3339;
 use liru_cluster_common::types::{
     cluster_volume_name, ContainerRecord, ContainerSpec, NodeRecord, NodeReport, PlacementRecord,
-    ShardRecord, ShardSyncSummary, VolumeRecord, VOLUME_KIND_SHARD,
+    ShardChunkHolder, ShardDirtyState, ShardNodeDistribution, ShardPeer, ShardRecord,
+    ShardSyncSummary, VolumeRecord, VOLUME_KIND_SHARD,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 /// 台帳スキーマの現行版数。
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 8;
 
 /// 台帳への接続を表す型。操作はすべてこの型のメソッド経由で行う。
 pub struct Ledger {
@@ -93,6 +94,49 @@ impl Ledger {
                 .execute_batch(SCHEMA_V4)
                 .context("スキーマ v4 の適用に失敗しました")?;
             self.conn
+                .pragma_update(None, "user_version", 4)
+                .context("スキーマ版数の更新に失敗しました")?;
+        }
+        if version < 5 {
+            // v5: 所在表へシャード実体の大きさを持たせる（分布表示）。
+            // 追加列のみで、既存行は 0（未報告）になる。所在表は主ノードの
+            // 報告で丸ごと入れ替わるため、次回報告で自然に埋まる。
+            self.conn
+                .execute_batch(SCHEMA_V5)
+                .context("スキーマ v5 の適用に失敗しました")?;
+            self.conn
+                .pragma_update(None, "user_version", 5)
+                .context("スキーマ版数の更新に失敗しました")?;
+        }
+        if version < 6 {
+            // v6: シャード報告の差分チェーン状態（CHUNK-DB-DESIGN.md §2）。
+            self.conn
+                .execute_batch(SCHEMA_V6)
+                .context("スキーマ v6 の適用に失敗しました")?;
+            self.conn
+                .pragma_update(None, "user_version", 6)
+                .context("スキーマ版数の更新に失敗しました")?;
+        }
+        if version < 7 {
+            // v7: シャードボリュームの dirty 状態（ライトバックジャーナル、
+            // SHARD-WRITEBACK.md §5）。報告の写しをボリュームごとに
+            // 最新値で持つ。
+            self.conn
+                .execute_batch(SCHEMA_V7)
+                .context("スキーマ v7 の適用に失敗しました")?;
+            self.conn
+                .pragma_update(None, "user_version", 7)
+                .context("スキーマ版数の更新に失敗しました")?;
+        }
+        if version < 8 {
+            // v8: shard 分散配置ステージ0（DISTRIBUTED-SHARD-DESIGN.md
+            // §7.1、§10 ステージ0、§13.1 決定8・9）。
+            // shards をコピー＝1行へ作り替え、volumes へ冗長度と
+            // 対象ノード群の列を足す。
+            self.conn
+                .execute_batch(SCHEMA_V8)
+                .context("スキーマ v8 の適用に失敗しました")?;
+            self.conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .context("スキーマ版数の更新に失敗しました")?;
         }
@@ -122,7 +166,10 @@ impl Ledger {
     ///
     /// ノード行を upsert し、そのノードのコンテナ一覧を丸ごと入れ替える。
     /// イメージは `images` 表へ（名前とタグに分解して）登録しておく。
-    pub fn upsert_node_report(&mut self, report: &NodeReport) -> Result<()> {
+    /// ノード報告を取り込む。戻り値は、シャード所在の全件再送を
+    /// 要求するボリューム名の一覧（差分チェーンの不一致・集計の
+    /// 食い違いがあった分）。呼び出し側は応答でエージェントへ返す。
+    pub fn upsert_node_report(&mut self, report: &NodeReport) -> Result<Vec<String>> {
         let now = now_rfc3339();
         let tx = self.conn.transaction()?;
 
@@ -202,39 +249,239 @@ impl Ledger {
             )?;
         }
 
-        // シャードの所在は、主ノードの報告を正として丸ごと入れ替える
-        // （コンテナ一覧と同じ扱い。消えたシャードを残さない）。
-        // 複製ノードからの報告（role = replica）は所在を持たないため無視する。
+        // シャードの所在は、保持ノード本人の報告を正として台帳へ
+        // 写す（分散配置ステージ0、設計 §7.1）。
+        //
+        // 報告ノード自身のコピーだけを、そのノードの行
+        // （node_id = 報告ノード）として取り込む。ボリュームの
+        // 解決は報告の role で行う：`primary` なら
+        // primary_node_id = 報告ノード、`replica` なら
+        // replica_node_id = 報告ノードのボリューム。
+        //
+        // - primary：従来の差分チェーン（shard_report_state、
+        //   volume_id 単位。チェーンは主ノードだけが使う）で
+        //   取り込む。全件はそのノードの行だけ入れ替え、差分は
+        //   そのノードの行だけ upsert／削除する。集計突合も
+        //   報告ノードの行だけで行う。
+        // - replica：差分（delta = true）は取り込まず再送要求に
+        //   回す。全件（delta = false）は報告ノードの行を丸ごと
+        //   入れ替える。集計があれば報告ノードの行と突合する。
+        // - shard_volume_state（dirty）の更新は primary の報告の
+        //   ときだけ（従来どおり）。
+        let mut resync: Vec<String> = Vec::new();
         for shard_volume in &report.shard_volumes {
-            if shard_volume.role != "primary" {
+            if shard_volume.role != "primary" && shard_volume.role != "replica" {
                 continue;
             }
-            let volume_id: Option<i64> = tx
-                .query_row(
+            let is_primary = shard_volume.role == "primary";
+            let volume_id: Option<i64> = if is_primary {
+                tx.query_row(
                     "SELECT id FROM volumes WHERE name = ?1 AND primary_node_id = ?2",
                     params![shard_volume.volume, node_id],
                     |row| row.get(0),
                 )
-                .ok();
+                .ok()
+            } else {
+                // replica 報告の解決：通常は replica_node_id = 報告
+                // ノードで引く。分散形ボリューム（ステージ2）では
+                // replica_node_id は NULL で、保持ノードは対象群の
+                // どれでもありうるため、名前＋ distributed = 1 でも
+                // 引けるよう解決を広げる（保持ノード本人の報告を
+                // そのノードの行として取り込む点は従来どおり）。
+                tx.query_row(
+                    "SELECT id FROM volumes WHERE name = ?1 AND replica_node_id = ?2",
+                    params![shard_volume.volume, node_id],
+                    |row| row.get(0),
+                )
+                .ok()
+                .or_else(|| {
+                    tx.query_row(
+                        "SELECT id FROM volumes WHERE name = ?1 AND distributed = 1",
+                        params![shard_volume.volume],
+                        |row| row.get(0),
+                    )
+                    .ok()
+                })
+            };
             let Some(volume_id) = volume_id else {
                 continue;
             };
-            tx.execute(
-                "DELETE FROM shards WHERE volume_id = ?1",
-                params![volume_id],
-            )?;
-            for entry in &shard_volume.entries {
+            let mut applied = true;
+            if is_primary && shard_volume.delta {
+                // 差分：チェーンが一致する場合だけ取り込む。
+                let stored: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT boot_id, seq FROM shard_report_state WHERE volume_id = ?1",
+                        params![volume_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .ok();
+                let chain_ok = stored
+                    .map(|(boot, seq)| {
+                        boot == report.boot_id && seq == shard_volume.base_seq as i64
+                    })
+                    .unwrap_or(false);
+                if chain_ok {
+                    for entry in &shard_volume.entries {
+                        tx.execute(
+                            "INSERT INTO shards
+                               (volume_id, file_id, path, idx, version, replica_state,
+                                updated_at, size_bytes, node_id)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                             ON CONFLICT(volume_id, file_id, idx, node_id) DO UPDATE SET
+                               path = excluded.path,
+                               version = excluded.version,
+                               replica_state = excluded.replica_state,
+                               updated_at = excluded.updated_at,
+                               size_bytes = excluded.size_bytes",
+                            params![
+                                volume_id,
+                                entry.file_id as i64,
+                                entry.file_path,
+                                entry.index as i64,
+                                entry.version as i64,
+                                entry.replica_state,
+                                now,
+                                entry.size_bytes as i64,
+                                node_id,
+                            ],
+                        )?;
+                    }
+                    for deleted in &shard_volume.deletes {
+                        tx.execute(
+                            "DELETE FROM shards
+                             WHERE volume_id = ?1 AND file_id = ?2 AND idx = ?3
+                               AND node_id = ?4",
+                            params![
+                                volume_id,
+                                deleted.file_id as i64,
+                                deleted.index as i64,
+                                node_id
+                            ],
+                        )?;
+                    }
+                    tx.execute(
+                        "INSERT INTO shard_report_state (volume_id, boot_id, seq)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(volume_id) DO UPDATE SET
+                           boot_id = excluded.boot_id, seq = excluded.seq",
+                        params![volume_id, report.boot_id, shard_volume.report_seq as i64],
+                    )?;
+                } else {
+                    // チェーンが切れている差分は取り込まない（古い所在を
+                    // 残し、全件の再送を要求して正に戻す）。
+                    applied = false;
+                    resync.push(shard_volume.volume.clone());
+                }
+            } else if !is_primary && shard_volume.delta {
+                // 複製の差分報告は取り込まない（複製は常に全件で
+                // 報告する前提のため、差分が来たら全件の再送を要求する）。
+                applied = false;
+                resync.push(shard_volume.volume.clone());
+            } else {
+                // 全件：報告ノードの行だけを丸ごと入れ替える
+                // （他の保持ノードの行は残す）。
                 tx.execute(
-                    "INSERT INTO shards
-                       (volume_id, file_id, path, idx, version, replica_state, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "DELETE FROM shards WHERE volume_id = ?1 AND node_id = ?2",
+                    params![volume_id, node_id],
+                )?;
+                for entry in &shard_volume.entries {
+                    tx.execute(
+                        "INSERT INTO shards
+                           (volume_id, file_id, path, idx, version, replica_state, updated_at,
+                            size_bytes, node_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            volume_id,
+                            entry.file_id as i64,
+                            entry.file_path,
+                            entry.index as i64,
+                            entry.version as i64,
+                            entry.replica_state,
+                            now,
+                            entry.size_bytes as i64,
+                            node_id,
+                        ],
+                    )?;
+                }
+                if is_primary {
+                    tx.execute(
+                        "INSERT INTO shard_report_state (volume_id, boot_id, seq)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(volume_id) DO UPDATE SET
+                           boot_id = excluded.boot_id, seq = excluded.seq",
+                        params![volume_id, report.boot_id, shard_volume.report_seq as i64],
+                    )?;
+                }
+            }
+            // 集計との突合：報告ノードの行だけを取り込んだ結果が
+            // エージェントの集計（自ノード分）と食い違う場合は、
+            // 静かにずれたままにせず全件の再送を要求する。
+            if applied {
+                if let Some(summary) = &shard_volume.summary {
+                    let (count, size_sum): (i64, i64) = tx.query_row(
+                        "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM shards
+                         WHERE volume_id = ?1 AND node_id = ?2",
+                        params![volume_id, node_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    let mut synced: i64 = 0;
+                    let mut none_count: i64 = 0;
+                    {
+                        let mut stmt = tx.prepare(
+                            "SELECT replica_state, COUNT(*) FROM shards
+                             WHERE volume_id = ?1 AND node_id = ?2
+                             GROUP BY replica_state",
+                        )?;
+                        let rows = stmt.query_map(params![volume_id, node_id], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                        })?;
+                        for row in rows {
+                            let (state, n) = row?;
+                            match state.as_str() {
+                                "synced" => synced = n,
+                                "none" => none_count = n,
+                                _ => {}
+                            }
+                        }
+                    }
+                    let pending = count - synced - none_count;
+                    if count != summary.total as i64
+                        || size_sum != summary.size_bytes as i64
+                        || synced != summary.synced as i64
+                        || none_count != summary.none as i64
+                        || pending != summary.pending as i64
+                    {
+                        resync.push(shard_volume.volume.clone());
+                    }
+                }
+            }
+            // dirty 状態の写し（v7）。primary の報告のときだけ更新する。
+            // 所在の取り込み可否とは独立に、報告が届いた時点の
+            // 最新値で差し替える（未反映分の追跡は報告そのものが
+            // 根拠で、差分チェーンとは無関係）。
+            if is_primary {
+                tx.execute(
+                    "INSERT INTO shard_volume_state
+                       (volume_id, manifest_dirty, last_persist_unix, dirty_chunks,
+                        dirty_bytes, oldest_dirty_age_secs, last_flush_unix, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(volume_id) DO UPDATE SET
+                       manifest_dirty = excluded.manifest_dirty,
+                       last_persist_unix = excluded.last_persist_unix,
+                       dirty_chunks = excluded.dirty_chunks,
+                       dirty_bytes = excluded.dirty_bytes,
+                       oldest_dirty_age_secs = excluded.oldest_dirty_age_secs,
+                       last_flush_unix = excluded.last_flush_unix,
+                       updated_at = excluded.updated_at",
                     params![
                         volume_id,
-                        entry.file_id as i64,
-                        entry.file_path,
-                        entry.index as i64,
-                        entry.version as i64,
-                        entry.replica_state,
+                        shard_volume.manifest_dirty as i64,
+                        shard_volume.last_persist_unix,
+                        shard_volume.dirty_chunks as i64,
+                        shard_volume.dirty_bytes as i64,
+                        shard_volume.oldest_dirty_age_secs.map(|v| v as i64),
+                        shard_volume.last_flush_unix,
                         now,
                     ],
                 )?;
@@ -242,7 +489,7 @@ impl Ledger {
         }
 
         tx.commit()?;
-        Ok(())
+        Ok(resync)
     }
 
     /// 台帳のノード一覧を返す。
@@ -406,11 +653,9 @@ impl Ledger {
     /// （チェックポイント済みの DB ファイルが、その時点の全データになる）。
     /// 他の接続が書き込み中で畳めない場合はエラーにする。
     pub fn checkpoint_truncate(&mut self) -> Result<()> {
-        let busy: i64 = self.conn.query_row(
-            "PRAGMA wal_checkpoint(TRUNCATE)",
-            [],
-            |row| row.get(0),
-        )?;
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
         if busy != 0 {
             return Err(anyhow::anyhow!(
                 "WAL チェックポイントが他接続に阻まれました (busy={})",
@@ -452,18 +697,25 @@ impl Ledger {
                         params![replica_name],
                         |row| row.get(0),
                     )
-                    .with_context(|| {
-                        format!("複製先ノードが台帳にありません: {}", replica_name)
-                    })?,
+                    .with_context(|| format!("複製先ノードが台帳にありません: {}", replica_name))?,
             ),
             None => None,
         };
         let now = now_rfc3339();
+        // 目標コピー数の初期値（分散配置ステージ0、§13.1 決定8）：
+        // shard は複製先があれば 2、無ければ 1。local は NULL。
+        // 作成リクエストで明示された場合は、呼び出し側が
+        // [`Ledger::set_volume_copy_settings`] で上書きする。
+        let derived_copy_count: Option<i64> = if kind == VOLUME_KIND_SHARD {
+            Some(if replica_node_id.is_some() { 2 } else { 1 })
+        } else {
+            None
+        };
         self.conn.execute(
             "INSERT INTO volumes
                (name, size_bytes, primary_node_id, replica_node_id, encryption_key_id,
-                state, path, kind, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'creating', ?6, ?7, ?8, ?8)",
+                state, path, kind, copy_count, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'creating', ?6, ?7, ?8, ?9, ?9)",
             params![
                 name,
                 size_bytes as i64,
@@ -472,13 +724,17 @@ impl Ledger {
                 encryption_key_id,
                 path,
                 kind,
+                derived_copy_count,
                 now
             ],
         )?;
         let id = self.conn.last_insert_rowid();
         match self.get_volume(id)? {
             Some(record) => Ok(record),
-            None => Err(anyhow::anyhow!("作成したボリュームが読み戻せません: id={}", id)),
+            None => Err(anyhow::anyhow!(
+                "作成したボリュームが読み戻せません: id={}",
+                id
+            )),
         }
     }
 
@@ -494,7 +750,8 @@ impl Ledger {
             let mut stmt = self.conn.prepare(
                 "SELECT v.id, v.name, v.size_bytes, pn.name, rn.name,
                         v.encryption_key_id, v.state, v.entity_state, v.usage_bytes,
-                        v.path, v.created_at, v.updated_at, v.kind
+                        v.path, v.created_at, v.updated_at, v.kind,
+                        v.copy_count, v.node_group, v.distributed
                  FROM volumes v
                  LEFT JOIN nodes pn ON pn.id = v.primary_node_id
                  LEFT JOIN nodes rn ON rn.id = v.replica_node_id
@@ -524,12 +781,15 @@ impl Ledger {
     fn query_volumes(&self, only_id: Option<i64>) -> Result<Vec<VolumeRecord>> {
         let sql = "SELECT v.id, v.name, v.size_bytes, pn.name, rn.name,
                     v.encryption_key_id, v.state, v.entity_state, v.usage_bytes,
-                    v.path, v.created_at, v.updated_at, v.kind
+                    v.path, v.created_at, v.updated_at, v.kind,
+                    v.copy_count, v.node_group, v.distributed
              FROM volumes v
              LEFT JOIN nodes pn ON pn.id = v.primary_node_id
              LEFT JOIN nodes rn ON rn.id = v.replica_node_id";
         let mut stmt = match only_id {
-            Some(_) => self.conn.prepare(&format!("{} WHERE v.id = ?1 ORDER BY v.name", sql))?,
+            Some(_) => self
+                .conn
+                .prepare(&format!("{} WHERE v.id = ?1 ORDER BY v.name", sql))?,
             None => self.conn.prepare(&format!("{} ORDER BY v.name", sql))?,
         };
         let mut volumes = Vec::new();
@@ -555,48 +815,195 @@ impl Ledger {
             // local 方式には付けない（複製の概念が無いため）。
             if volume.kind == VOLUME_KIND_SHARD {
                 volume.shard_sync = Some(self.shard_sync_summary(volume.id)?);
+                volume.shard_distribution = Some(self.shard_distribution(volume)?);
+                volume.shard_dirty = self.shard_dirty_state(volume.id)?;
             }
         }
         Ok(volumes)
     }
 
-    /// ボリュームのシャード同期状態を、所在表の状態別件数で集計する。
+    /// ボリュームのシャード同期状態を、コピーごとの行と目標
+    /// コピー数から導出する（分散配置ステージ0、設計 §7.1・§8）。
     ///
-    /// 所在行がまだ無い（主ノードの報告が未着）場合は総数 0 になり、
-    /// 全体状態は `unknown` になる（分からないものを同期済みにしない）。
-    /// 想定外の状態文字列は総数にだけ数え、全体状態は「未完了」側
-    /// （`pending`）へ倒れるよう、既知3状態の合計との差で補正する。
+    /// 導出の規則：
+    /// - 目標は `volumes.copy_count`。NULL なら複製先の有無で
+    ///   2／1 に倒す（移行前の行と、台帳へ直接作った行への保険）。
+    /// - `total` は相異なる (file_id, idx) の数。
+    /// - `replica_state = 'manifest'` の行はコピーとして数えない
+    ///   （ステージ2：分散ボリュームのゲートウェイが「自ノードは
+    ///   保持していない」ことを表すために出す行であり、保持の
+    ///   実体ではない）。チャンク自体の総数には含める（コピー 0 件
+    ///   のチャンクとして `pending` 側に倒れる）。
+    /// - チャンクごとに「`synced` な行を持つ相異なるノード数」を
+    ///   数える。目標が2以上なら、その数が目標以上で `synced`、
+    ///   未満は `pending`、`none` は 0。目標が1なら、`synced` な
+    ///   コピーが1つでもあれば `none`（冗長なしとして従来表示を
+    ///   維持）、無ければ `pending`、`synced` は 0。
+    /// - 全体状態は [`ShardSyncSummary::from_counts`] の規則を
+    ///   そのまま使う（total = 0 は `unknown` 等）。ここで
+    ///   `from_counts` へ渡す件数は、行数ではなく上記の規則で
+    ///   分類したチャンク数である。
+    /// 所在行がまだ無い場合は総数 0 になり、全体状態は
+    /// `unknown` になる（分からないものを同期済みにしない）。
     fn shard_sync_summary(&self, volume_id: i64) -> Result<ShardSyncSummary> {
-        let mut stmt = self.conn.prepare(
-            "SELECT replica_state, COUNT(*) FROM shards
-             WHERE volume_id = ?1 GROUP BY replica_state",
-        )?;
-        let rows = stmt.query_map(params![volume_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?;
-        let (mut synced, mut pending, mut none) = (0u64, 0u64, 0u64);
-        let mut total: u64 = 0;
-        for row in rows {
-            let (state, count) = row?;
-            let count = count as u64;
-            total += count;
-            match state.as_str() {
-                "synced" => synced = count,
-                "pending" => pending = count,
-                "none" => none = count,
-                _ => {}
+        let (copy_count, replica_node_id): (Option<i64>, Option<i64>) = self
+            .conn
+            .query_row(
+                "SELECT copy_count, replica_node_id FROM volumes WHERE id = ?1",
+                params![volume_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, None));
+        let target: u64 = match copy_count {
+            Some(v) if v >= 1 => v as u64,
+            _ => {
+                if replica_node_id.is_some() {
+                    2
+                } else {
+                    1
+                }
+            }
+        };
+        // チャンクごとに、synced なコピーを持つノードの集合を集める。
+        let mut synced_nodes: std::collections::HashMap<
+            (i64, i64),
+            std::collections::HashSet<i64>,
+        > = std::collections::HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT file_id, idx, node_id, replica_state FROM shards
+                 WHERE volume_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![volume_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (file_id, idx, node_id, state) = row?;
+                let nodes = synced_nodes.entry((file_id, idx)).or_default();
+                if state == "synced" {
+                    nodes.insert(node_id);
+                }
             }
         }
-        drop(stmt);
-        let mut summary = ShardSyncSummary::from_counts(synced, pending, none);
-        if summary.total != total {
-            // 想定外の状態文字列があった分は、未完了として扱う
-            // （行があるのに unknown や synced とは言わない）。
-            summary.pending += total - summary.total;
-            summary.total = total;
-            summary.overall = "pending".to_string();
+        let total = synced_nodes.len() as u64;
+        let (mut synced, mut pending, mut none) = (0u64, 0u64, 0u64);
+        for nodes in synced_nodes.values() {
+            let count = nodes.len() as u64;
+            if target >= 2 {
+                if count >= target {
+                    synced += 1;
+                } else {
+                    pending += 1;
+                }
+            } else if count >= 1 {
+                none += 1;
+            } else {
+                pending += 1;
+            }
         }
+        let mut summary = ShardSyncSummary::from_counts(synced, pending, none);
+        // from_counts の total は3分類の合計であり、定義上 total と
+        // 一致する。念のため相異なるチャンク数で揃える。
+        summary.total = total;
         Ok(summary)
+    }
+
+    /// ボリュームのシャードがどのノードにどれだけ置かれているかを、
+    /// 所在表を保持ノードごとに集計する（分布表示、2026-12-11。
+    /// ステージ0でコピーごとの集計へ変更、設計 §8・§13.1 決定9）。
+    ///
+    /// 数え方は [`ShardNodeDistribution`] の説明のとおり：行を
+    /// 保持ノードごとにまとめ、チャンク数＝行数、容量＝
+    /// `size_bytes` の合計とする（保持ノード本人の報告に基づく
+    /// ため、実体と一致する）。`role` は正本ノードなら `primary`、
+    /// それ以外は `replica`。並びは正本ノードの行を先頭にし、
+    /// 残りは容量の降順とする。
+    fn shard_distribution(&self, volume: &VolumeRecord) -> Result<Vec<ShardNodeDistribution>> {
+        let primary_node_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT primary_node_id FROM volumes WHERE id = ?1",
+                params![volume.id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let mut distribution: Vec<(bool, ShardNodeDistribution)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT s.node_id, n.name, COUNT(*),
+                        COALESCE(SUM(s.size_bytes), 0)
+                 FROM shards s
+                 LEFT JOIN nodes n ON n.id = s.node_id
+                 WHERE s.volume_id = ?1 AND s.replica_state != 'manifest'
+                 GROUP BY s.node_id, n.name",
+            )?;
+            let rows = stmt.query_map(params![volume.id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (node_id, node_name, chunks, bytes) = row?;
+                let is_primary = primary_node_id == Some(node_id);
+                distribution.push((
+                    is_primary,
+                    ShardNodeDistribution {
+                        node_name: node_name.unwrap_or_default(),
+                        role: if is_primary {
+                            "primary".to_string()
+                        } else {
+                            "replica".to_string()
+                        },
+                        chunks: chunks as u64,
+                        bytes: bytes as u64,
+                    },
+                ));
+            }
+        }
+        // 正本を先頭に、残りは容量の降順。
+        distribution.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.bytes.cmp(&a.1.bytes))
+                .then_with(|| a.1.node_name.cmp(&b.1.node_name))
+        });
+        Ok(distribution.into_iter().map(|(_, entry)| entry).collect())
+    }
+
+    /// ボリュームの dirty 状態（報告の写し）を返す。
+    ///
+    /// 主ノードの報告がまだ無ければ `None`（分からないものを
+    /// 「未反映なし」とは言わないため、0 の状態とは区別する）。
+    fn shard_dirty_state(&self, volume_id: i64) -> Result<Option<ShardDirtyState>> {
+        let state = self
+            .conn
+            .query_row(
+                "SELECT manifest_dirty, last_persist_unix, dirty_chunks,
+                        dirty_bytes, oldest_dirty_age_secs, last_flush_unix
+                 FROM shard_volume_state WHERE volume_id = ?1",
+                params![volume_id],
+                |row| {
+                    Ok(ShardDirtyState {
+                        manifest_dirty: row.get::<_, i64>(0)? != 0,
+                        last_persist_unix: row.get(1)?,
+                        dirty_chunks: row.get::<_, i64>(2)? as u64,
+                        dirty_bytes: row.get::<_, i64>(3)? as u64,
+                        oldest_dirty_age_secs: row.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                        last_flush_unix: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(state)
     }
 
     /// そのボリュームを使っている配置を `<ノード名>/<コンテナ名>` で返す。
@@ -608,9 +1015,11 @@ impl Ledger {
         let placements = self.list_placements()?;
         let mut used_by = Vec::new();
         for placement in placements {
-            let uses = placement.spec.volumes.iter().any(|mount| {
-                cluster_volume_name(&mount.source) == Some(volume_name)
-            });
+            let uses = placement
+                .spec
+                .volumes
+                .iter()
+                .any(|mount| cluster_volume_name(&mount.source) == Some(volume_name));
             if uses {
                 used_by.push(format!("{}/{}", placement.node_name, placement.spec.name));
             }
@@ -639,12 +1048,52 @@ impl Ledger {
         Ok(())
     }
 
+    /// ボリュームの目標コピー数と対象ノード群を記録する
+    /// （分散配置ステージ0、§13.1 決定1・3・8）。
+    ///
+    /// 作成ハンドラが、リクエストで明示された `copy_count`／
+    /// `node_group`（未指定時の導出値を含む）を保存するために使う。
+    pub fn set_volume_copy_settings(
+        &mut self,
+        id: i64,
+        copy_count: Option<u32>,
+        node_group: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE volumes SET copy_count = ?1, node_group = ?2, updated_at = ?3
+             WHERE id = ?4",
+            params![copy_count.map(|v| v as i64), node_group, now_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    /// ボリュームの分散形フラグを記録する（分散配置ステージ2）。
+    ///
+    /// 作成ハンドラが、分散作成のときに台帳行へ `distributed = 1`
+    /// を保存するために使う。`primary_node_id` はゲートウェイ、
+    /// `replica_node_id` は NULL のまま（作成時にそう作る）。
+    pub fn set_volume_distributed(&mut self, id: i64, distributed: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE volumes SET distributed = ?1, updated_at = ?2 WHERE id = ?3",
+            params![distributed as i64, now_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
     /// ボリュームの定義を消す（実体の削除が済んだあとに呼ぶ）。
     ///
     /// シャードの所在行も一緒に消す（外部キー制約に頼らず明示的に消す）。
     pub fn delete_volume(&mut self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM shards WHERE volume_id = ?1", params![id])?;
+        self.conn.execute(
+            "DELETE FROM shard_report_state WHERE volume_id = ?1",
+            params![id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM shard_volume_state WHERE volume_id = ?1",
+            params![id],
+        )?;
         self.conn
             .execute("DELETE FROM volumes WHERE id = ?1", params![id])?;
         Ok(())
@@ -654,13 +1103,14 @@ impl Ledger {
     pub fn list_shards(&self, volume_id: i64) -> Result<Vec<ShardRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT s.volume_id, v.name, s.path, s.file_id, s.idx, s.version,
-                    pn.name, rn.name, s.replica_state, s.updated_at
+                    pn.name, rn.name, s.replica_state, s.updated_at, holder.name
              FROM shards s
              JOIN volumes v ON v.id = s.volume_id
              LEFT JOIN nodes pn ON pn.id = v.primary_node_id
              LEFT JOIN nodes rn ON rn.id = v.replica_node_id
+             LEFT JOIN nodes holder ON holder.id = s.node_id
              WHERE s.volume_id = ?1
-             ORDER BY s.path, s.idx",
+             ORDER BY s.path, s.idx, s.node_id",
         )?;
         let rows = stmt.query_map(params![volume_id], |row| {
             Ok(ShardRecord {
@@ -674,6 +1124,7 @@ impl Ledger {
                 replica_node_name: row.get(7)?,
                 replica_state: row.get(8)?,
                 updated_at: row.get(9)?,
+                node_name: row.get(10)?,
             })
         })?;
         let mut shards = Vec::new();
@@ -681,6 +1132,19 @@ impl Ledger {
             shards.push(row?);
         }
         Ok(shards)
+    }
+
+    /// 配置表を組む（分散配置ステージ1）。
+    ///
+    /// shards 表のコピー行（チャンク→保持ノード）を、ゲートウェイ
+    /// open 用の [`ShardChunkHolder`] の並びへ変換する。保持ノードの
+    /// 候補順は、正本を先頭にし、残りはコピー行の並び順とする。
+    /// コピー行が無いチャンクは配置表に含めない（ゲートウェイ側は
+    /// 正本フォールバックで読む）。
+    pub fn shard_placement(&self, volume_id: i64) -> Result<Vec<ShardChunkHolder>> {
+        let shards = self.list_shards(volume_id)?;
+        let nodes = self.list_nodes()?;
+        Ok(build_shard_placement(&shards, &nodes))
     }
 
     /// そのノードに既に割り当てられたボリューム容量の合計（バイト）。
@@ -698,6 +1162,37 @@ impl Ledger {
         Ok(total.unwrap_or(0) as u64)
     }
 
+    /// ノードごとの shard 保持バイト合計（全ボリューム分）。
+    ///
+    /// 所在表（shards、コピー＝1行）の `size_bytes` を保持ノード
+    /// ごとに集計する。リバランス（設計 §6.3）の物差しである
+    /// プール使用率の分子として、ゲートウェイへ渡すノード状態に
+    /// 埋める。保持が無いノードは結果に含まれない（呼び出し側で
+    /// 0 として扱う）。
+    pub fn shard_held_bytes_by_node(&self) -> Result<std::collections::HashMap<String, u64>> {
+        // `replica_state = 'manifest'` の行はコピーとして数えない
+        // （台帳の既存の導出と同じ約束。`shard_sync_summary` の説明
+        // を参照）。数えると、ゲートウェイが保持していないチャンク
+        // までゲートウェイの保持量に積まれ、移動エンジンの
+        // フィードバックが壊れる（2026-12-13 の nt-archives 分散で
+        // 実際に踏んだ）。
+        let mut stmt = self.conn.prepare(
+            "SELECT n.name, COALESCE(SUM(s.size_bytes), 0) FROM shards s
+             JOIN nodes n ON n.id = s.node_id
+             WHERE s.replica_state != 'manifest'
+             GROUP BY n.name",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (name, bytes) = row?;
+            out.insert(name, bytes.max(0) as u64);
+        }
+        Ok(out)
+    }
+
     /// ボリュームの鍵識別子を返す（鍵参照用。鍵そのものは台帳に無い）。
     pub fn volume_encryption_key_id(&self, volume_id: i64) -> Result<Option<String>> {
         let value = self.conn.query_row(
@@ -707,6 +1202,53 @@ impl Ledger {
         )?;
         Ok(value)
     }
+}
+
+/// コピー行とノード一覧から配置表を組む（[`Ledger::shard_placement`] の実体）。
+///
+/// `(file_id, index)` ごとに保持ノードを集め、候補順は正本
+/// （`primary_node_name`）を先頭に、残りは行の出現順とする。
+/// 保持ノード名が引けない行（`node_name` が無い、またはノードが
+/// 台帳に無い）は飛ばす。結果は `(file_id, index)` の昇順。
+fn build_shard_placement(shards: &[ShardRecord], nodes: &[NodeRecord]) -> Vec<ShardChunkHolder> {
+    use std::collections::BTreeMap;
+    let peer_of = |name: &str| -> Option<ShardPeer> {
+        nodes.iter().find(|n| n.name == name).map(|n| ShardPeer {
+            name: n.name.clone(),
+            tailscale_ip: n.tailscale_ip.clone(),
+            agent_port: n.agent_port,
+        })
+    };
+    let mut grouped: BTreeMap<(u64, u64), Vec<ShardPeer>> = BTreeMap::new();
+    // 正本を先頭へ寄せるため、まず正本の行から集める。
+    for pass in 0..2 {
+        for shard in shards {
+            let Some(node_name) = &shard.node_name else {
+                continue;
+            };
+            let is_primary = shard.primary_node_name.as_deref() == Some(node_name.as_str());
+            if (pass == 0) != is_primary {
+                continue;
+            }
+            let Some(peer) = peer_of(node_name) else {
+                continue;
+            };
+            let holders = grouped
+                .entry((shard.file_id as u64, shard.index as u64))
+                .or_default();
+            if !holders.iter().any(|p| p.name == peer.name) {
+                holders.push(peer);
+            }
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|((file_id, index), nodes)| ShardChunkHolder {
+            file_id,
+            index,
+            nodes,
+        })
+        .collect()
 }
 
 /// nodes 行（list_nodes / get_node の SELECT 順）を `NodeRecord` へ変換する。
@@ -766,8 +1308,15 @@ fn volume_from_row(row: &rusqlite::Row) -> rusqlite::Result<VolumeRecord> {
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
         kind: row.get(12)?,
+        copy_count: row.get::<_, Option<i64>>(13)?.map(|v| v as u32),
+        node_group: row.get(14)?,
+        distributed: row.get::<_, i64>(15)? != 0,
         // 同期集計は一覧クエリ側で shards 表から付ける（行マッピングでは付けない）。
         shard_sync: None,
+        // 分布集計も同様に一覧クエリ側で付ける。
+        shard_distribution: None,
+        // dirty 状態も同様に一覧クエリ側で shard_volume_state から付ける。
+        shard_dirty: None,
     })
 }
 
@@ -908,6 +1457,106 @@ CREATE TABLE shards (
 CREATE INDEX idx_shards_volume ON shards (volume_id);
 ";
 
+/// スキーマ v5 の差分（分布表示）。
+///
+/// - shards.size_bytes：シャード実体（ノンス＋暗号文）の大きさ。
+///   ノードごとの分布集計に使う。既存行は移行不要で 0（未報告）になり、
+///   次回の主ノード報告で入れ替わる。
+const SCHEMA_V5: &str = "
+ALTER TABLE shards ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0;
+";
+
+/// スキーマ v6 の差分（チャンク索引の DB 化、CHUNK-DB-DESIGN.md §2）。
+///
+/// - shard_report_state：ボリュームごとの報告チェーン状態。
+///   差分報告の適用可否を（boot_id, seq）の一致で判定するために持つ。
+///   所在表そのものは従来どおり報告の写しで、この表は「どの報告まで
+///   取り込んだか」の物差しにすぎない。
+const SCHEMA_V6: &str = "
+CREATE TABLE shard_report_state (
+  volume_id INTEGER PRIMARY KEY REFERENCES volumes(id),
+  boot_id   TEXT NOT NULL DEFAULT '',
+  seq       INTEGER NOT NULL DEFAULT 0
+);
+";
+
+/// スキーマ v7 の差分（ライトバックジャーナル、SHARD-WRITEBACK.md §5）。
+///
+/// - shard_volume_state：ボリュームごとの dirty 状態の最新値。
+///   主ノード報告（manifest_dirty／last_persist_unix／dirty_chunks／
+///   dirty_bytes／oldest_dirty_age_secs／last_flush_unix）の写しで、
+///   台帳・表示で未反映分を追うための表。報告が来るたびに丸ごと
+///   差し替える（履歴は持たない）。
+const SCHEMA_V7: &str = "
+CREATE TABLE shard_volume_state (
+  volume_id             INTEGER PRIMARY KEY REFERENCES volumes(id),
+  manifest_dirty        INTEGER NOT NULL DEFAULT 0,
+  last_persist_unix     INTEGER,
+  dirty_chunks          INTEGER NOT NULL DEFAULT 0,
+  dirty_bytes           INTEGER NOT NULL DEFAULT 0,
+  oldest_dirty_age_secs INTEGER,
+  last_flush_unix       INTEGER,
+  updated_at            TEXT NOT NULL DEFAULT ''
+);
+";
+
+/// スキーマ v8 の差分（shard 分散配置ステージ0、
+/// DISTRIBUTED-SHARD-DESIGN.md §7.1・§13.1 決定8）。
+///
+/// - shards：保持ノードの概念を持たせるため表を作り替える
+///   （SQLite は UNIQUE 制約を変更できないため、新表へ移して差し替える）。
+///   新表は `node_id` を持ち、一意制約は
+///   `(volume_id, file_id, idx, node_id)`（コピー＝1行）。
+///   既存行は、そのボリュームの正本ノード（`primary_node_id`）の
+///   コピーとして移す。移行時点の行は正本のマニフェスト由来であり、
+///   正本自身のコピーはマニフェストと一致しているため、
+///   `replica_state` は 'synced' に寄せる（従来の `pending`／`none`
+///   は「正本から見た複製の状態」であって、正本自身のコピーの
+///   状態ではないため、そのまま引き継がない）。
+///   `primary_node_id` が NULL の行はあり得ない想定だが、あれば
+///   `node_id = 0`（どのノードでもない番兵）で移す。
+/// - volumes.copy_count：目標コピー数（§13.1 決定8）。
+///   初期値は `kind = 'shard'` の行だけ、複製先があれば 2、
+///   無ければ 1 で埋める（`local` は NULL のまま）。
+/// - volumes.node_group：対象ノード群の指定（NULL＝全ノード）。
+/// - volumes.distributed：分散形ボリュームかどうか（移行はステージ3）。
+const SCHEMA_V8: &str = "
+ALTER TABLE volumes ADD COLUMN copy_count INTEGER;
+ALTER TABLE volumes ADD COLUMN node_group TEXT;
+ALTER TABLE volumes ADD COLUMN distributed INTEGER NOT NULL DEFAULT 0;
+
+UPDATE volumes
+   SET copy_count = CASE WHEN replica_node_id IS NOT NULL THEN 2 ELSE 1 END
+ WHERE kind = 'shard';
+
+CREATE TABLE shards_new (
+  id            INTEGER PRIMARY KEY,
+  volume_id     INTEGER NOT NULL REFERENCES volumes(id),
+  file_id       INTEGER NOT NULL,
+  path          TEXT NOT NULL,
+  idx           INTEGER NOT NULL,
+  version       INTEGER NOT NULL,
+  replica_state TEXT NOT NULL DEFAULT 'pending',
+  updated_at    TEXT NOT NULL,
+  size_bytes    INTEGER NOT NULL DEFAULT 0,
+  node_id       INTEGER NOT NULL,
+  UNIQUE (volume_id, file_id, idx, node_id)
+);
+
+INSERT INTO shards_new
+  (id, volume_id, file_id, path, idx, version, replica_state,
+   updated_at, size_bytes, node_id)
+SELECT s.id, s.volume_id, s.file_id, s.path, s.idx, s.version,
+       'synced', s.updated_at, s.size_bytes,
+       COALESCE(v.primary_node_id, 0)
+  FROM shards s
+  LEFT JOIN volumes v ON v.id = s.volume_id;
+
+DROP TABLE shards;
+ALTER TABLE shards_new RENAME TO shards;
+CREATE INDEX idx_shards_volume ON shards (volume_id);
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -932,7 +1581,72 @@ mod tests {
             agent_port: 47610,
             volumes: vec![],
             shard_volumes: vec![],
+            boot_id: String::new(),
         }
+    }
+
+    /// 配置表の構築（分散配置ステージ1）：コピー行をチャンクごとに
+    /// 集め、正本を候補の先頭にし、重複と引けないノードを除く。
+    #[test]
+    fn build_shard_placement_groups_copies_primary_first() {
+        let node = |id: i64, name: &str, ip: &str| NodeRecord {
+            id,
+            name: name.to_string(),
+            tailscale_ip: ip.to_string(),
+            role: "worker".to_string(),
+            docker_version: None,
+            cpu_cores: None,
+            mem_bytes: None,
+            disk_total_bytes: None,
+            disk_free_bytes: None,
+            status: "online".to_string(),
+            cert_serial: None,
+            last_seen_at: None,
+            agent_port: 47610,
+        };
+        let nodes = vec![
+            node(1, "node-a", "100.64.0.1"),
+            node(2, "node-b", "100.64.0.2"),
+        ];
+        let shard = |file_id: i64, index: i64, holder: Option<&str>| ShardRecord {
+            volume_id: 1,
+            volume_name: "vol".to_string(),
+            file_path: "/f".to_string(),
+            file_id,
+            index,
+            version: 1,
+            primary_node_name: Some("node-a".to_string()),
+            replica_node_name: Some("node-b".to_string()),
+            replica_state: "synced".to_string(),
+            updated_at: String::new(),
+            node_name: holder.map(|s| s.to_string()),
+        };
+        // 複製の行が先に来ても、正本が候補の先頭になる。
+        let shards = vec![
+            shard(7, 0, Some("node-b")),
+            shard(7, 0, Some("node-a")),
+            shard(7, 0, Some("node-a")),
+            shard(7, 1, Some("node-b")),
+            shard(8, 0, None),
+            shard(9, 0, Some("node-ghost")),
+        ];
+        let placement = build_shard_placement(&shards, &nodes);
+        assert_eq!(placement.len(), 2);
+        assert_eq!(placement[0].file_id, 7);
+        assert_eq!(placement[0].index, 0);
+        assert_eq!(
+            placement[0]
+                .nodes
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["node-a", "node-b"]
+        );
+        assert_eq!(placement[0].nodes[0].tailscale_ip, "100.64.0.1");
+        assert_eq!(placement[0].nodes[0].agent_port, 47610);
+        assert_eq!(placement[1].index, 1);
+        assert_eq!(placement[1].nodes.len(), 1);
+        assert_eq!(placement[1].nodes[0].name, "node-b");
     }
 
     /// 台帳の作成→ノード報告の記録→読み戻しが一通りできることを確かめる。
@@ -1177,6 +1891,57 @@ mod tests {
         Ok(())
     }
 
+    /// dirty 状態（ライトバックの未反映分）が報告から台帳へ保存され、
+    /// ボリューム一覧に付いて返ることを確かめる（v7）。
+    #[test]
+    fn shard_dirty_state_roundtrip() -> Result<()> {
+        use liru_cluster_common::types::ShardVolumeReport;
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        ledger.create_volume_record(
+            "shard-dirty",
+            256 * 1024 * 1024,
+            "node-a",
+            Some("volkey-dirty"),
+            None,
+            "shard",
+            None,
+        )?;
+        // 報告が無いうちは dirty 状態は付かない（不明と未反映なしは別）。
+        let volumes = ledger.list_volumes()?;
+        let volume = volumes.iter().find(|v| v.name == "shard-dirty").unwrap();
+        assert!(volume.shard_dirty.is_none());
+
+        let mut report = sample_report();
+        report.shard_volumes = vec![ShardVolumeReport {
+            volume: "shard-dirty".to_string(),
+            role: "primary".to_string(),
+            report_seq: 0,
+            base_seq: 0,
+            delta: false,
+            deletes: vec![],
+            summary: None,
+            entries: vec![],
+            manifest_dirty: true,
+            last_persist_unix: Some(1_700_000_000),
+            dirty_chunks: 3,
+            dirty_bytes: 1_572_864,
+            oldest_dirty_age_secs: Some(2),
+            last_flush_unix: Some(1_700_000_100),
+        }];
+        ledger.upsert_node_report(&report)?;
+        let volumes = ledger.list_volumes()?;
+        let volume = volumes.iter().find(|v| v.name == "shard-dirty").unwrap();
+        let dirty = volume.shard_dirty.clone().expect("dirty 状態が付くはず");
+        assert!(dirty.manifest_dirty);
+        assert_eq!(dirty.dirty_chunks, 3);
+        assert_eq!(dirty.dirty_bytes, 1_572_864);
+        assert_eq!(dirty.oldest_dirty_age_secs, Some(2));
+        assert_eq!(dirty.last_flush_unix, Some(1_700_000_100));
+        assert_eq!(dirty.last_persist_unix, Some(1_700_000_000));
+        Ok(())
+    }
+
     /// シャードボリュームの作成（方式と複製先）と、主ノード報告による
     /// シャード所在の反映・入れ替え・削除を確かめる。
     #[test]
@@ -1207,6 +1972,17 @@ mod tests {
         report.shard_volumes = vec![ShardVolumeReport {
             volume: "shard-a".to_string(),
             role: "primary".to_string(),
+            report_seq: 0,
+            base_seq: 0,
+            delta: false,
+            deletes: vec![],
+            summary: None,
+            manifest_dirty: false,
+            last_persist_unix: None,
+            dirty_chunks: 0,
+            dirty_bytes: 0,
+            oldest_dirty_age_secs: None,
+            last_flush_unix: None,
             entries: vec![
                 ShardReportEntry {
                     file_path: "/data.bin".to_string(),
@@ -1214,6 +1990,8 @@ mod tests {
                     index: 0,
                     version: 1,
                     replica_state: "synced".to_string(),
+                    size_bytes: 524328,
+                    hash: String::new(),
                 },
                 ShardReportEntry {
                     file_path: "/data.bin".to_string(),
@@ -1221,6 +1999,8 @@ mod tests {
                     index: 1,
                     version: 1,
                     replica_state: "pending".to_string(),
+                    size_bytes: 1048616,
+                    hash: String::new(),
                 },
             ],
         }];
@@ -1239,6 +2019,184 @@ mod tests {
         // ボリュームを消すと所在行も消える。
         ledger.delete_volume(created.id)?;
         assert!(ledger.list_shards(created.id)?.is_empty());
+        Ok(())
+    }
+
+    /// ノード別保持量（移動エンジンの物差し）は、`manifest` 状態の
+    /// 行をコピーとして数えないことを確かめる。数えると、分散
+    /// ボリュームでゲートウェイが保持していないチャンクまで
+    /// ゲートウェイの保持量に積まれ、移動のフィードバックが
+    /// 壊れる（2026-12-13 の nt-archives 分散で実際に踏んだ）。
+    #[test]
+    fn shard_held_bytes_excludes_manifest_rows() -> Result<()> {
+        use liru_cluster_common::types::{ShardReportEntry, ShardVolumeReport};
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        ledger.create_volume_record(
+            "shard-held",
+            256 * 1024 * 1024,
+            "node-a",
+            Some("volkey-held"),
+            None,
+            "shard",
+            None,
+        )?;
+        let entry = |index: u64, state: &str, size: u64| ShardReportEntry {
+            file_path: "/data.bin".to_string(),
+            file_id: 1,
+            index,
+            version: 1,
+            replica_state: state.to_string(),
+            size_bytes: size,
+            hash: String::new(),
+        };
+        let mut report = sample_report();
+        report.shard_volumes = vec![ShardVolumeReport {
+            volume: "shard-held".to_string(),
+            role: "primary".to_string(),
+            report_seq: 0,
+            base_seq: 0,
+            delta: false,
+            deletes: vec![],
+            summary: None,
+            manifest_dirty: false,
+            last_persist_unix: None,
+            dirty_chunks: 0,
+            dirty_bytes: 0,
+            oldest_dirty_age_secs: None,
+            last_flush_unix: None,
+            entries: vec![
+                entry(0, "synced", 1_000_000),
+                entry(1, "manifest", 2_000_000),
+                entry(2, "pending", 4_000_000),
+            ],
+        }];
+        ledger.upsert_node_report(&report)?;
+        let held = ledger.shard_held_bytes_by_node()?;
+        // manifest の 2,000,000 は数えない。synced と pending は
+        // 実コピーの行として数える。
+        assert_eq!(held.get("node-a"), Some(&5_000_000));
+        Ok(())
+    }
+
+    /// 差分報告の取り込み：チェーンが一致すれば upsert＋削除が効き、
+    /// 一致しなければ取り込まず再送要求が返り、集計が食い違えば
+    /// 再送要求が返ることを確かめる（CHUNK-DB-DESIGN.md §2）。
+    #[test]
+    fn shard_delta_reports() -> Result<()> {
+        use liru_cluster_common::types::{
+            ShardReportDelete, ShardReportEntry, ShardReportSummary, ShardVolumeReport,
+        };
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        let mut report_b = sample_report();
+        report_b.name = "node-b".to_string();
+        ledger.upsert_node_report(&report_b)?;
+        let created = ledger.create_volume_record(
+            "shard-d",
+            256 * 1024 * 1024,
+            "node-a",
+            Some("volkey-004"),
+            None,
+            "shard",
+            Some("node-b"),
+        )?;
+        let entry = |index: u64, version: u64, state: &str, size: u64| ShardReportEntry {
+            file_path: "/data.bin".to_string(),
+            file_id: 1,
+            index,
+            version,
+            replica_state: state.to_string(),
+            size_bytes: size,
+            hash: String::new(),
+        };
+        let summary = |total: u64, synced: u64, pending: u64, size: u64| {
+            Some(ShardReportSummary {
+                total,
+                synced,
+                pending,
+                none: 0,
+                size_bytes: size,
+            })
+        };
+        // 全件（seq 1）：2件。
+        let mut report = sample_report();
+        report.boot_id = "boot-1".to_string();
+        report.shard_volumes = vec![ShardVolumeReport {
+            volume: "shard-d".to_string(),
+            role: "primary".to_string(),
+            report_seq: 1,
+            base_seq: 0,
+            delta: false,
+            deletes: vec![],
+            summary: summary(2, 1, 1, 300),
+            manifest_dirty: false,
+            last_persist_unix: None,
+            dirty_chunks: 0,
+            dirty_bytes: 0,
+            oldest_dirty_age_secs: None,
+            last_flush_unix: None,
+            entries: vec![entry(0, 1, "synced", 100), entry(1, 1, "pending", 200)],
+        }];
+        let resync = ledger.upsert_node_report(&report)?;
+        assert!(resync.is_empty());
+        assert_eq!(ledger.list_shards(created.id)?.len(), 2);
+
+        // 差分（base 1 → seq 2）：index 1 を変更、index 2 を追加、index 0 を削除。
+        report.shard_volumes = vec![ShardVolumeReport {
+            volume: "shard-d".to_string(),
+            role: "primary".to_string(),
+            report_seq: 2,
+            base_seq: 1,
+            delta: true,
+            deletes: vec![ShardReportDelete {
+                file_id: 1,
+                index: 0,
+            }],
+            summary: summary(2, 1, 1, 700),
+            manifest_dirty: false,
+            last_persist_unix: None,
+            dirty_chunks: 0,
+            dirty_bytes: 0,
+            oldest_dirty_age_secs: None,
+            last_flush_unix: None,
+            entries: vec![entry(1, 2, "synced", 300), entry(2, 1, "pending", 400)],
+        }];
+        let resync = ledger.upsert_node_report(&report)?;
+        assert!(resync.is_empty());
+        let shards = ledger.list_shards(created.id)?;
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0].index, 1);
+        assert_eq!(shards[0].version, 2);
+        assert_eq!(shards[0].replica_state, "synced");
+        assert_eq!(shards[1].index, 2);
+
+        // チェーン不一致の差分（base が古い）は取り込まれず、再送要求が返る。
+        report.shard_volumes[0].base_seq = 1;
+        report.shard_volumes[0].report_seq = 3;
+        report.shard_volumes[0].entries = vec![entry(9, 1, "synced", 50)];
+        report.shard_volumes[0].deletes = vec![];
+        report.shard_volumes[0].summary = summary(3, 2, 1, 750);
+        let resync = ledger.upsert_node_report(&report)?;
+        assert_eq!(resync, vec!["shard-d".to_string()]);
+        assert_eq!(ledger.list_shards(created.id)?.len(), 2);
+
+        // チェーンは合っているが集計が食い違う場合も、再送要求が返る。
+        report.shard_volumes[0].base_seq = 2;
+        report.shard_volumes[0].report_seq = 3;
+        report.shard_volumes[0].entries = vec![];
+        report.shard_volumes[0].summary = summary(99, 0, 0, 1);
+        let resync = ledger.upsert_node_report(&report)?;
+        assert_eq!(resync, vec!["shard-d".to_string()]);
+
+        // 起動が変わった差分は、base が合っていても取り込まれない。
+        report.boot_id = "boot-2".to_string();
+        report.shard_volumes[0].base_seq = 3;
+        report.shard_volumes[0].report_seq = 4;
+        report.shard_volumes[0].summary = summary(2, 1, 1, 700);
+        let resync = ledger.upsert_node_report(&report)?;
+        assert_eq!(resync, vec!["shard-d".to_string()]);
+        assert_eq!(ledger.list_shards(created.id)?.len(), 2);
         Ok(())
     }
 
@@ -1263,12 +2221,25 @@ mod tests {
         report.shard_volumes = vec![ShardVolumeReport {
             volume: "scratch".to_string(),
             role: "primary".to_string(),
+            report_seq: 0,
+            base_seq: 0,
+            delta: false,
+            deletes: vec![],
+            summary: None,
+            manifest_dirty: false,
+            last_persist_unix: None,
+            dirty_chunks: 0,
+            dirty_bytes: 0,
+            oldest_dirty_age_secs: None,
+            last_flush_unix: None,
             entries: vec![ShardReportEntry {
                 file_path: "/tmp.bin".to_string(),
                 file_id: 1,
                 index: 0,
                 version: 3,
                 replica_state: "none".to_string(),
+                size_bytes: 262184,
+                hash: String::new(),
             }],
         }];
         ledger.upsert_node_report(&report)?;
@@ -1319,6 +2290,17 @@ mod tests {
         report.shard_volumes = vec![ShardVolumeReport {
             volume: "shard-a".to_string(),
             role: "primary".to_string(),
+            report_seq: 0,
+            base_seq: 0,
+            delta: false,
+            deletes: vec![],
+            summary: None,
+            manifest_dirty: false,
+            last_persist_unix: None,
+            dirty_chunks: 0,
+            dirty_bytes: 0,
+            oldest_dirty_age_secs: None,
+            last_flush_unix: None,
             entries: vec![
                 ShardReportEntry {
                     file_path: "/data.bin".to_string(),
@@ -1326,6 +2308,8 @@ mod tests {
                     index: 0,
                     version: 1,
                     replica_state: "synced".to_string(),
+                    size_bytes: 524328,
+                    hash: String::new(),
                 },
                 ShardReportEntry {
                     file_path: "/data.bin".to_string(),
@@ -1333,6 +2317,8 @@ mod tests {
                     index: 1,
                     version: 1,
                     replica_state: "pending".to_string(),
+                    size_bytes: 1048616,
+                    hash: String::new(),
                 },
             ],
         }];
@@ -1343,18 +2329,662 @@ mod tests {
             .find(|v| v.id == shard.id)
             .and_then(|v| v.shard_sync.clone())
             .unwrap();
+        // ステージ0の数え方では、目標2に対して synced なコピーは
+        // 正本の1ノード分しかないため、どちらのチャンクも目標未満で
+        // pending になる（旧数え方の synced 1 + pending 1 ではない）。
         assert_eq!(summary.total, 2);
-        assert_eq!(summary.synced, 1);
-        assert_eq!(summary.pending, 1);
+        assert_eq!(summary.synced, 0);
+        assert_eq!(summary.pending, 2);
         assert_eq!(summary.overall, "pending");
 
-        // 全部 synced になった報告 → 全体は synced。
+        // 正本・複製の両方から全件 synced の報告が届くと synced。
         report.shard_volumes[0].entries[1].replica_state = "synced".to_string();
         ledger.upsert_node_report(&report)?;
+        let mut replica_report = sample_report();
+        replica_report.name = "node-b".to_string();
+        replica_report.shard_volumes = vec![ShardVolumeReport {
+            volume: "shard-a".to_string(),
+            role: "replica".to_string(),
+            report_seq: 0,
+            base_seq: 0,
+            delta: false,
+            deletes: vec![],
+            summary: None,
+            manifest_dirty: false,
+            last_persist_unix: None,
+            dirty_chunks: 0,
+            dirty_bytes: 0,
+            oldest_dirty_age_secs: None,
+            last_flush_unix: None,
+            entries: vec![
+                ShardReportEntry {
+                    file_path: "/data.bin".to_string(),
+                    file_id: 1,
+                    index: 0,
+                    version: 1,
+                    replica_state: "synced".to_string(),
+                    size_bytes: 524328,
+                    hash: String::new(),
+                },
+                ShardReportEntry {
+                    file_path: "/data.bin".to_string(),
+                    file_id: 1,
+                    index: 1,
+                    version: 1,
+                    replica_state: "synced".to_string(),
+                    size_bytes: 1048616,
+                    hash: String::new(),
+                },
+            ],
+        }];
+        ledger.upsert_node_report(&replica_report)?;
         let volume = ledger.get_volume(shard.id)?.unwrap();
         let summary = volume.shard_sync.unwrap();
         assert_eq!(summary.synced, 2);
         assert_eq!(summary.overall, "synced");
+        Ok(())
+    }
+
+    /// 一覧取得で、シャードボリュームにノード別分布が付き、保持
+    /// ノードごとの行（本人の報告分）になること、ミラーなしでは
+    /// 正本だけになること、local には付かないことを確かめる
+    /// （分布表示、2026-12-11。ステージ0でコピーごとの集計へ変更）。
+    #[test]
+    fn list_volumes_includes_shard_distribution() -> Result<()> {
+        use liru_cluster_common::types::{ShardReportEntry, ShardVolumeReport};
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        let mut report_b = sample_report();
+        report_b.name = "node-b".to_string();
+        ledger.upsert_node_report(&report_b)?;
+
+        let mirrored = ledger.create_volume_record(
+            "shard-a",
+            256 * 1024 * 1024,
+            "node-a",
+            Some("volkey-002"),
+            None,
+            "shard",
+            Some("node-b"),
+        )?;
+        let plain = ledger.create_volume_record(
+            "scratch",
+            64 * 1024 * 1024,
+            "node-a",
+            Some("volkey-003"),
+            None,
+            "shard",
+            None,
+        )?;
+        ledger.create_volume_record("vol-a", 1024, "node-a", None, None, "local", None)?;
+
+        // 報告前は分布は空（保持ノード本人の報告が無い分を
+        // 水増ししない。ステージ0でコピーごとの集計へ変わった）。
+        let volumes = ledger.list_volumes()?;
+        let distribution = volumes
+            .iter()
+            .find(|v| v.id == mirrored.id)
+            .and_then(|v| v.shard_distribution.clone())
+            .expect("シャードボリュームには分布が付く");
+        assert_eq!(distribution.len(), 0);
+        // local ボリュームには分布が付かない。
+        let local = volumes.iter().find(|v| v.name == "vol-a").unwrap();
+        assert_eq!(local.shard_distribution, None);
+
+        // synced 1（524328）+ pending 1（1048616）の報告。
+        let mut report = sample_report();
+        report.shard_volumes = vec![
+            ShardVolumeReport {
+                volume: "shard-a".to_string(),
+                role: "primary".to_string(),
+                report_seq: 0,
+                base_seq: 0,
+                delta: false,
+                deletes: vec![],
+                summary: None,
+                manifest_dirty: false,
+                last_persist_unix: None,
+                dirty_chunks: 0,
+                dirty_bytes: 0,
+                oldest_dirty_age_secs: None,
+                last_flush_unix: None,
+                entries: vec![
+                    ShardReportEntry {
+                        file_path: "/data.bin".to_string(),
+                        file_id: 1,
+                        index: 0,
+                        version: 1,
+                        replica_state: "synced".to_string(),
+                        size_bytes: 524328,
+                        hash: String::new(),
+                    },
+                    ShardReportEntry {
+                        file_path: "/data.bin".to_string(),
+                        file_id: 1,
+                        index: 1,
+                        version: 1,
+                        replica_state: "pending".to_string(),
+                        size_bytes: 1048616,
+                        hash: String::new(),
+                    },
+                ],
+            },
+            ShardVolumeReport {
+                volume: "scratch".to_string(),
+                role: "primary".to_string(),
+                report_seq: 0,
+                base_seq: 0,
+                delta: false,
+                deletes: vec![],
+                summary: None,
+                manifest_dirty: false,
+                last_persist_unix: None,
+                dirty_chunks: 0,
+                dirty_bytes: 0,
+                oldest_dirty_age_secs: None,
+                last_flush_unix: None,
+                entries: vec![ShardReportEntry {
+                    file_path: "/tmp.bin".to_string(),
+                    file_id: 1,
+                    index: 0,
+                    version: 3,
+                    replica_state: "none".to_string(),
+                    size_bytes: 262184,
+                    hash: String::new(),
+                }],
+            },
+        ];
+        ledger.upsert_node_report(&report)?;
+
+        let volumes = ledger.list_volumes()?;
+        let distribution = volumes
+            .iter()
+            .find(|v| v.id == mirrored.id)
+            .and_then(|v| v.shard_distribution.clone())
+            .unwrap();
+        // 正本本人の報告分だけが1行になる（全件とその合計）。
+        assert_eq!(distribution.len(), 1);
+        assert_eq!(distribution[0].role, "primary");
+        assert_eq!(distribution[0].chunks, 2);
+        assert_eq!(distribution[0].bytes, 524328 + 1048616);
+
+        // 複製本人から報告が届くと、そのノードの行が増える。
+        // 状態は問わず行数を数えるため、pending のコピーも含む。
+        let mut replica_report = sample_report();
+        replica_report.name = "node-b".to_string();
+        replica_report.shard_volumes = vec![ShardVolumeReport {
+            volume: "shard-a".to_string(),
+            role: "replica".to_string(),
+            report_seq: 0,
+            base_seq: 0,
+            delta: false,
+            deletes: vec![],
+            summary: None,
+            manifest_dirty: false,
+            last_persist_unix: None,
+            dirty_chunks: 0,
+            dirty_bytes: 0,
+            oldest_dirty_age_secs: None,
+            last_flush_unix: None,
+            entries: vec![
+                ShardReportEntry {
+                    file_path: "/data.bin".to_string(),
+                    file_id: 1,
+                    index: 0,
+                    version: 1,
+                    replica_state: "synced".to_string(),
+                    size_bytes: 524328,
+                    hash: String::new(),
+                },
+                ShardReportEntry {
+                    file_path: "/data.bin".to_string(),
+                    file_id: 1,
+                    index: 1,
+                    version: 1,
+                    replica_state: "pending".to_string(),
+                    size_bytes: 1048616,
+                    hash: String::new(),
+                },
+            ],
+        }];
+        ledger.upsert_node_report(&replica_report)?;
+        let volumes = ledger.list_volumes()?;
+        let distribution = volumes
+            .iter()
+            .find(|v| v.id == mirrored.id)
+            .and_then(|v| v.shard_distribution.clone())
+            .unwrap();
+        assert_eq!(distribution.len(), 2);
+        assert_eq!(distribution[0].role, "primary");
+        assert_eq!(distribution[1].role, "replica");
+        assert_eq!(distribution[1].node_name, "node-b");
+        assert_eq!(distribution[1].chunks, 2);
+        assert_eq!(distribution[1].bytes, 524328 + 1048616);
+
+        // ミラーなしボリュームの分布は正本だけ。
+        let distribution = volumes
+            .iter()
+            .find(|v| v.id == plain.id)
+            .and_then(|v| v.shard_distribution.clone())
+            .unwrap();
+        assert_eq!(distribution.len(), 1);
+        assert_eq!(distribution[0].chunks, 1);
+        assert_eq!(distribution[0].bytes, 262184);
+        Ok(())
+    }
+
+    /// v7→v8 マイグレーションで、既存 shards 行が正本ノードの
+    /// コピーとして移り、`replica_state` が 'synced' に寄ることと、
+    /// volumes.copy_count の初期値が埋まることを確かめる
+    /// （ステージ0、テスト (a)）。
+    #[test]
+    fn schema_v8_migration_moves_shards_to_primary() -> Result<()> {
+        // v7 までのスキーマを手で組み立てた台帳を用意する。
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA_V1)?;
+        conn.execute_batch(SCHEMA_V2)?;
+        conn.execute_batch(SCHEMA_V3)?;
+        conn.execute_batch(SCHEMA_V4)?;
+        conn.execute_batch(SCHEMA_V5)?;
+        conn.execute_batch(SCHEMA_V6)?;
+        conn.execute_batch(SCHEMA_V7)?;
+        conn.pragma_update(None, "user_version", 7)?;
+        conn.execute(
+            "INSERT INTO nodes (name, tailscale_ip, created_at, updated_at)
+             VALUES ('node-a', '100.64.0.11', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z'),
+                    ('node-b', '100.64.0.12', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')",
+            [],
+        )?;
+        // node-a の ID を引いてボリュームと所在を作る。
+        let node_a: i64 =
+            conn.query_row("SELECT id FROM nodes WHERE name = 'node-a'", [], |row| {
+                row.get(0)
+            })?;
+        let node_b: i64 =
+            conn.query_row("SELECT id FROM nodes WHERE name = 'node-b'", [], |row| {
+                row.get(0)
+            })?;
+        conn.execute(
+            "INSERT INTO volumes
+               (name, size_bytes, primary_node_id, replica_node_id,
+                encryption_key_id, state, path, kind, created_at, updated_at)
+             VALUES ('shard-mig', 1024, ?1, ?2, NULL, 'active', NULL, 'shard',
+                     '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z'),
+                    ('shard-mig-single', 1024, ?1, NULL, NULL, 'active', NULL,
+                     'shard', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z'),
+                    ('local-mig', 1024, ?1, NULL, NULL, 'active', NULL,
+                     'local', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')",
+            params![node_a, node_b],
+        )?;
+        let volume_id: i64 = conn.query_row(
+            "SELECT id FROM volumes WHERE name = 'shard-mig'",
+            [],
+            |row| row.get(0),
+        )?;
+        // 旧形式の所在行（replica_state は正本から見た複製の状態）。
+        conn.execute(
+            "INSERT INTO shards
+               (volume_id, file_id, path, idx, version, replica_state,
+                updated_at, size_bytes)
+             VALUES (?1, 1, '/data.bin', 0, 3, 'pending',
+                     '2026-12-11T00:00:00Z', 100),
+                    (?1, 1, '/data.bin', 1, 3, 'none',
+                     '2026-12-11T00:00:00Z', 200)",
+            params![volume_id],
+        )?;
+        let mut ledger = Ledger { conn };
+        ledger.migrate()?;
+        let version: i64 = ledger
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(version, 8);
+        // 既存行は正本ノードのコピーとして移り、状態は synced に寄る。
+        let shards = ledger.list_shards(volume_id)?;
+        assert_eq!(shards.len(), 2);
+        for shard in &shards {
+            assert_eq!(shard.node_name.as_deref(), Some("node-a"));
+            assert_eq!(shard.replica_state, "synced");
+        }
+        // copy_count の初期値：ミラーあり shard は 2、なしは 1、
+        // local は NULL のまま。
+        let mirrored = ledger.get_volume_by_name("shard-mig")?.unwrap();
+        assert_eq!(mirrored.copy_count, Some(2));
+        assert_eq!(mirrored.distributed, false);
+        let single = ledger.get_volume_by_name("shard-mig-single")?.unwrap();
+        assert_eq!(single.copy_count, Some(1));
+        let local = ledger.get_volume_by_name("local-mig")?.unwrap();
+        assert_eq!(local.copy_count, None);
+        Ok(())
+    }
+
+    /// primary 報告と replica 報告を取り込むと分布が2ノード分に
+    /// なり、同期集計が目標2で synced になることを確かめる
+    /// （ステージ0、テスト (b)）。
+    #[test]
+    fn primary_and_replica_reports_make_two_node_distribution() -> Result<()> {
+        use liru_cluster_common::types::{ShardReportEntry, ShardReportSummary, ShardVolumeReport};
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        let mut report_b = sample_report();
+        report_b.name = "node-b".to_string();
+        ledger.upsert_node_report(&report_b)?;
+        let created = ledger.create_volume_record(
+            "shard-two",
+            256 * 1024 * 1024,
+            "node-a",
+            Some("volkey-two"),
+            None,
+            "shard",
+            Some("node-b"),
+        )?;
+        assert_eq!(created.copy_count, Some(2));
+        let entry = |index: u64| ShardReportEntry {
+            file_path: "/data.bin".to_string(),
+            file_id: 1,
+            index,
+            version: 1,
+            replica_state: "synced".to_string(),
+            size_bytes: 100,
+            hash: "abc".to_string(),
+        };
+        let summary = Some(ShardReportSummary {
+            total: 2,
+            synced: 2,
+            pending: 0,
+            none: 0,
+            size_bytes: 200,
+        });
+        let make_report = |role: &str| ShardVolumeReport {
+            volume: "shard-two".to_string(),
+            role: role.to_string(),
+            report_seq: 1,
+            base_seq: 0,
+            delta: false,
+            deletes: vec![],
+            summary: summary.clone(),
+            manifest_dirty: false,
+            last_persist_unix: None,
+            dirty_chunks: 0,
+            dirty_bytes: 0,
+            oldest_dirty_age_secs: None,
+            last_flush_unix: None,
+            entries: vec![entry(0), entry(1)],
+        };
+        let mut report = sample_report();
+        report.shard_volumes = vec![make_report("primary")];
+        let resync = ledger.upsert_node_report(&report)?;
+        assert!(resync.is_empty(), "resync: {resync:?}");
+        let mut replica_report = sample_report();
+        replica_report.name = "node-b".to_string();
+        replica_report.shard_volumes = vec![make_report("replica")];
+        let resync = ledger.upsert_node_report(&replica_report)?;
+        assert!(resync.is_empty(), "resync: {resync:?}");
+
+        // 所在はコピーごとに2ノード分（計4行）になる。
+        let shards = ledger.list_shards(created.id)?;
+        assert_eq!(shards.len(), 4);
+        assert_eq!(
+            shards
+                .iter()
+                .filter(|s| s.node_name.as_deref() == Some("node-a"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            shards
+                .iter()
+                .filter(|s| s.node_name.as_deref() == Some("node-b"))
+                .count(),
+            2
+        );
+        let volume = ledger.get_volume(created.id)?.unwrap();
+        let distribution = volume.shard_distribution.clone().unwrap();
+        assert_eq!(distribution.len(), 2);
+        assert_eq!(distribution[0].node_name, "node-a");
+        assert_eq!(distribution[0].role, "primary");
+        assert_eq!(distribution[1].node_name, "node-b");
+        assert_eq!(distribution[1].role, "replica");
+        let summary = volume.shard_sync.unwrap();
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.synced, 2);
+        assert_eq!(summary.pending, 0);
+        assert_eq!(summary.none, 0);
+        assert_eq!(summary.overall, "synced");
+        Ok(())
+    }
+
+    /// ミラーOFF（目標1）では、synced なコピーがあっても同期集計が
+    /// none 表示になることを確かめる（ステージ0、テスト (c)）。
+    #[test]
+    fn mirrorless_volume_sync_summary_is_none() -> Result<()> {
+        use liru_cluster_common::types::{ShardReportEntry, ShardVolumeReport};
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        let created = ledger.create_volume_record(
+            "shard-single",
+            128 * 1024 * 1024,
+            "node-a",
+            Some("volkey-single"),
+            None,
+            "shard",
+            None,
+        )?;
+        assert_eq!(created.copy_count, Some(1));
+        let mut report = sample_report();
+        report.shard_volumes = vec![ShardVolumeReport {
+            volume: "shard-single".to_string(),
+            role: "primary".to_string(),
+            report_seq: 1,
+            base_seq: 0,
+            delta: false,
+            deletes: vec![],
+            summary: None,
+            manifest_dirty: false,
+            last_persist_unix: None,
+            dirty_chunks: 0,
+            dirty_bytes: 0,
+            oldest_dirty_age_secs: None,
+            last_flush_unix: None,
+            entries: vec![ShardReportEntry {
+                file_path: "/tmp.bin".to_string(),
+                file_id: 1,
+                index: 0,
+                version: 1,
+                replica_state: "synced".to_string(),
+                size_bytes: 100,
+                hash: "abc".to_string(),
+            }],
+        }];
+        ledger.upsert_node_report(&report)?;
+        let volume = ledger.get_volume(created.id)?.unwrap();
+        let summary = volume.shard_sync.unwrap();
+        assert_eq!(summary.total, 1);
+        assert_eq!(summary.synced, 0);
+        assert_eq!(summary.pending, 0);
+        assert_eq!(summary.none, 1);
+        assert_eq!(summary.overall, "none");
+        Ok(())
+    }
+
+    /// replica の delta 報告は取り込まれず、再送要求になることを
+    /// 確かめる（ステージ0、テスト (d)）。
+    #[test]
+    fn replica_delta_report_requests_resync() -> Result<()> {
+        use liru_cluster_common::types::{ShardReportEntry, ShardVolumeReport};
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        let mut report_b = sample_report();
+        report_b.name = "node-b".to_string();
+        ledger.upsert_node_report(&report_b)?;
+        let created = ledger.create_volume_record(
+            "shard-delta-replica",
+            256 * 1024 * 1024,
+            "node-a",
+            Some("volkey-dr"),
+            None,
+            "shard",
+            Some("node-b"),
+        )?;
+        let mut replica_report = sample_report();
+        replica_report.name = "node-b".to_string();
+        replica_report.shard_volumes = vec![ShardVolumeReport {
+            volume: "shard-delta-replica".to_string(),
+            role: "replica".to_string(),
+            report_seq: 1,
+            base_seq: 0,
+            delta: true,
+            deletes: vec![],
+            summary: None,
+            manifest_dirty: false,
+            last_persist_unix: None,
+            dirty_chunks: 0,
+            dirty_bytes: 0,
+            oldest_dirty_age_secs: None,
+            last_flush_unix: None,
+            entries: vec![ShardReportEntry {
+                file_path: "/data.bin".to_string(),
+                file_id: 1,
+                index: 0,
+                version: 1,
+                replica_state: "synced".to_string(),
+                size_bytes: 100,
+                hash: "abc".to_string(),
+            }],
+        }];
+        let resync = ledger.upsert_node_report(&replica_report)?;
+        assert_eq!(resync, vec!["shard-delta-replica".to_string()]);
+        // 取り込まれていないため、所在行は増えていない。
+        assert!(ledger.list_shards(created.id)?.is_empty());
+        Ok(())
+    }
+
+    /// 分散形ボリュームでは、保持ノード（replica_node_id ではない
+    /// ノード）からの replica 報告も取り込まれ、`manifest` 行は
+    /// コピー数にも分布集計にも数えられないことを確かめる
+    /// （ステージ2、台帳 §8・§9）。
+    #[test]
+    fn distributed_holder_reports_and_manifest_rows() -> Result<()> {
+        use liru_cluster_common::types::{ShardReportEntry, ShardReportSummary, ShardVolumeReport};
+        let mut ledger = Ledger::open_in_memory()?;
+        ledger.upsert_node_report(&sample_report())?;
+        let mut report_b = sample_report();
+        report_b.name = "node-b".to_string();
+        ledger.upsert_node_report(&report_b)?;
+        let mut report_c = sample_report();
+        report_c.name = "node-c".to_string();
+        ledger.upsert_node_report(&report_c)?;
+        // ゲートウェイ = node-a、replica_node_id は NULL。
+        let created = ledger.create_volume_record(
+            "shard-dist",
+            256 * 1024 * 1024,
+            "node-a",
+            None,
+            None,
+            "shard",
+            None,
+        )?;
+        ledger.set_volume_copy_settings(created.id, Some(2), None)?;
+        ledger.set_volume_distributed(created.id, true)?;
+        let volume = ledger.get_volume(created.id)?.unwrap();
+        assert!(volume.distributed);
+        assert_eq!(volume.replica_node_name, None);
+
+        let entry = |index: u64, state: &str| ShardReportEntry {
+            file_path: "/data.bin".to_string(),
+            file_id: 1,
+            index,
+            version: 1,
+            replica_state: state.to_string(),
+            size_bytes: 100,
+            hash: "abc".to_string(),
+        };
+        let report_for = |name: &str, role: &str, entries: Vec<ShardReportEntry>, summary: Option<ShardReportSummary>| {
+            let mut report = sample_report();
+            report.name = name.to_string();
+            report.shard_volumes = vec![ShardVolumeReport {
+                volume: "shard-dist".to_string(),
+                role: role.to_string(),
+                report_seq: 1,
+                base_seq: 0,
+                delta: false,
+                deletes: vec![],
+                summary,
+                manifest_dirty: false,
+                last_persist_unix: None,
+                dirty_chunks: 0,
+                dirty_bytes: 0,
+                oldest_dirty_age_secs: None,
+                last_flush_unix: None,
+                entries,
+            }];
+            report
+        };
+        // ゲートウェイ（node-a）の主報告：チャンク0は自ノード保持
+        // （synced）、チャンク1は保持していない（manifest）。
+        let gateway_summary = ShardReportSummary {
+            total: 2,
+            synced: 1,
+            pending: 1,
+            none: 0,
+            size_bytes: 200,
+        };
+        let resync = ledger.upsert_node_report(&report_for(
+            "node-a",
+            "primary",
+            vec![entry(0, "synced"), entry(1, "manifest")],
+            Some(gateway_summary),
+        ))?;
+        assert!(resync.is_empty(), "resync: {resync:?}");
+        // 保持ノード node-b（replica_node_id ではない）からの
+        // replica 報告：チャンク1を保持している。
+        let holder_summary = ShardReportSummary {
+            total: 1,
+            synced: 1,
+            pending: 0,
+            none: 0,
+            size_bytes: 100,
+        };
+        let resync = ledger.upsert_node_report(&report_for(
+            "node-b",
+            "replica",
+            vec![entry(1, "synced")],
+            Some(holder_summary),
+        ))?;
+        assert!(resync.is_empty(), "resync: {resync:?}");
+        // 対象外のノード node-c からの報告は、分散形でも
+        // replica_node_id 解決にはならないが、名前＋distributed の
+        // 解決で取り込まれてしまう点に注意：現行の解決拡張は
+        // 「対象群のどれでも」を台帳だけでは区別できないため、
+        // 認可はエージェント側の登録簿と証明書 CN が担う。
+        // ここでは node-c の報告は送らない。
+
+        let shards = ledger.list_shards(created.id)?;
+        // node-a の2行（synced＋manifest）と node-b の1行。
+        assert_eq!(shards.len(), 3);
+        let volume = ledger.get_volume(created.id)?.unwrap();
+        // 同期集計：チャンク0は synced コピー1つ（目標2未満→pending
+        // 扱いではなく、コピー数導出では pending）、チャンク1は
+        // node-b の synced 1つ。manifest 行はコピーに数えないため、
+        // どちらのチャンクも目標2には届かず pending。
+        let summary = volume.shard_sync.clone().unwrap();
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.synced, 0);
+        assert_eq!(summary.pending, 2);
+        // 分布集計：manifest 行は数えないため、node-a は1チャンク、
+        // node-b は1チャンク。
+        let distribution = volume.shard_distribution.clone().unwrap();
+        assert_eq!(distribution.len(), 2);
+        let a = distribution
+            .iter()
+            .find(|d| d.node_name == "node-a")
+            .unwrap();
+        assert_eq!(a.chunks, 1);
+        assert_eq!(a.bytes, 100);
+        let b = distribution
+            .iter()
+            .find(|d| d.node_name == "node-b")
+            .unwrap();
+        assert_eq!(b.chunks, 1);
         Ok(())
     }
 }

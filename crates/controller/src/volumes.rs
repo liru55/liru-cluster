@@ -96,6 +96,73 @@ pub fn choose_replica_node(
     choose_volume_node(&candidates, reserved, size_bytes, preferred)
 }
 
+/// 対象ノード群の指定（カンマ区切りのノード名並び）を解釈する。
+///
+/// 空要素は捨てる。実在チェックは呼び出し側（作成ハンドラ）が
+/// 台帳のノード一覧と突き合わせて行う。
+pub fn parse_node_group(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// 対象ノード群の実効空き合計（分散配置ステージ2）。
+///
+/// `group` が `Some` の場合はその集合に属するノードだけ、`None`
+/// の場合は online の全ノードを対象にする。各ノードの実効空きは
+/// [`effective_free`]（ディスク空き − 予約合計）で、ディスク情報が
+/// 無いノードは 0 として数える（候補にはならないが、合計を
+/// 不当に押し上げもしない）。
+pub fn group_effective_free(
+    nodes: &[NodeRecord],
+    reserved: &[(String, u64)],
+    group: Option<&[String]>,
+) -> u64 {
+    nodes
+        .iter()
+        .filter(|node| match group {
+            Some(names) => names.iter().any(|name| name == &node.name),
+            None => true,
+        })
+        .map(|node| effective_free(node, reserved).unwrap_or(0))
+        .sum()
+}
+
+/// 分散ボリュームの容量検証：対象ノード群の実効空き合計が
+/// 要求容量以上なら作れる（単一ノードに収まる必要はない。
+/// 分散配置ステージ2、設計 §3.2）。
+pub fn group_fits(
+    nodes: &[NodeRecord],
+    reserved: &[(String, u64)],
+    group: Option<&[String]>,
+    size_bytes: u64,
+) -> bool {
+    group_effective_free(nodes, reserved, group) >= size_bytes
+}
+
+/// 分散ボリュームのゲートウェイを決める。
+///
+/// 対象ノード群の中で実効空きが最大のノード。同点なら名前順で
+/// 決め、結果を安定させる。候補が無ければ `None`。
+pub fn choose_gateway_node(
+    nodes: &[NodeRecord],
+    reserved: &[(String, u64)],
+    group: Option<&[String]>,
+) -> Option<String> {
+    nodes
+        .iter()
+        .filter(|node| match group {
+            Some(names) => names.iter().any(|name| name == &node.name),
+            None => true,
+        })
+        .filter_map(|node| {
+            effective_free(node, reserved).map(|free| (free, node.name.clone()))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+        .map(|(_, name)| name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +254,59 @@ mod tests {
         // 候補が主ノードだけなら決まらない。
         let only = vec![node("main", "online", Some(90_000))];
         assert_eq!(choose_replica_node(&only, &[], 5_000, "main", None), None);
+    }
+
+    /// 分散ボリュームの容量検証：単一ノードには収まらない大きさでも、
+    /// 対象群の実効空き合計で収まれば通ることを確かめる（ステージ2）。
+    #[test]
+    fn group_capacity_uses_sum_of_effective_free() {
+        let nodes = vec![
+            node("a", "online", Some(10_000)),
+            node("b", "online", Some(9_000)),
+            node("down", "offline", Some(90_000)),
+        ];
+        // 単一ノードでは 15,000 はどこにも収まらない。
+        assert_eq!(choose_volume_node(&nodes, &[], 15_000, None), None);
+        // 対象群（全ノード）合計は online の 19,000 で収まる。
+        assert!(group_fits(&nodes, &[], None, 15_000));
+        assert!(!group_fits(&nodes, &[], None, 19_001));
+        // 予約は実効空きから引かれる（a は 2,000 しか残らない）。
+        let reserved = vec![("a".to_string(), 8_000)];
+        assert_eq!(group_effective_free(&nodes, &reserved, None), 11_000);
+        assert!(!group_fits(&nodes, &reserved, None, 15_000));
+        // 対象群を指定すれば、その集合だけが合計の対象になる。
+        let group = vec!["b".to_string()];
+        assert_eq!(group_effective_free(&nodes, &[], Some(&group)), 9_000);
+        assert!(!group_fits(&nodes, &[], Some(&group), 15_000));
+    }
+
+    /// ゲートウェイ決定は実効空き最大、同点は名前順で決定的。
+    #[test]
+    fn gateway_choice_is_max_effective_free_then_name() {
+        let nodes = vec![
+            node("b", "online", Some(10_000)),
+            node("a", "online", Some(10_000)),
+            node("c", "online", Some(5_000)),
+        ];
+        assert_eq!(
+            choose_gateway_node(&nodes, &[], None).as_deref(),
+            Some("a")
+        );
+        let group = vec!["c".to_string()];
+        assert_eq!(
+            choose_gateway_node(&nodes, &[], Some(&group)).as_deref(),
+            Some("c")
+        );
+    }
+
+    /// 対象群の解釈：カンマ区切り・前後の空白・空要素を処理する。
+    #[test]
+    fn node_group_parsing() {
+        assert_eq!(
+            parse_node_group(" cocoa-2 ,cocoa-3,, "),
+            vec!["cocoa-2".to_string(), "cocoa-3".to_string()]
+        );
+        assert!(parse_node_group("").is_empty());
     }
 
     /// 容量の下限チェック。

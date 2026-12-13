@@ -24,7 +24,14 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 /// 読み取り上限（ヘッダ）。これを超えるリクエストは切断する。
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// 読み取り上限（ボディ）。ノード報告が収まる十分な大きさに取る。
-const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+///
+/// 報告には開いている shard ボリュームのチャンク明細が全件入る
+/// （1件あたり JSON で約200バイト）。約12.5万件のボリュームで
+/// 16MiB を超えて報告が Broken pipe で落ちた実績があるため
+/// （2026-12-11、emdash-host-archive）、上限は明細100万件級まで
+/// 収まる大きさに取る。内部 mTLS 通信専用の上限なので、外部公開
+/// サーバの防御線としては扱わない。
+const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 /// HTTP リクエスト（サーバ側でハンドラへ渡す形）。
 #[derive(Debug)]
@@ -71,8 +78,8 @@ impl Response {
 
 /// PEM ファイルから証明書チェーンを読む。
 pub fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-    let data = std::fs::read(path)
-        .with_context(|| format!("証明書を読めません: {}", path.display()))?;
+    let data =
+        std::fs::read(path).with_context(|| format!("証明書を読めません: {}", path.display()))?;
     let certs = CertificateDer::pem_slice_iter(&data)
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("証明書 PEM の解析に失敗しました")?;
@@ -104,7 +111,9 @@ pub fn server_config(
 ) -> Result<Arc<ServerConfig>> {
     let mut roots = RootCertStore::empty();
     for cert in load_certs(ca_cert_path)? {
-        roots.add(cert).context("CA 証明書をストアへ追加できません")?;
+        roots
+            .add(cert)
+            .context("CA 証明書をストアへ追加できません")?;
     }
     let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
         .build()
@@ -126,7 +135,9 @@ pub fn client_config(
 ) -> Result<Arc<ClientConfig>> {
     let mut roots = RootCertStore::empty();
     for cert in load_certs(ca_cert_path)? {
-        roots.add(cert).context("CA 証明書をストアへ追加できません")?;
+        roots
+            .add(cert)
+            .context("CA 証明書をストアへ追加できません")?;
     }
     let config = ClientConfig::builder()
         .with_root_certificates(roots)
@@ -139,7 +150,11 @@ pub fn client_config(
 ///
 /// ハンドラは `Fn(Request) -> Future<Output = Response>`。
 /// この関数は通常戻らない（エラーで待ち受け自体が壊れた場合のみ Err）。
-pub async fn serve<F, Fut>(listener: TcpListener, config: Arc<ServerConfig>, handler: F) -> Result<()>
+pub async fn serve<F, Fut>(
+    listener: TcpListener,
+    config: Arc<ServerConfig>,
+    handler: F,
+) -> Result<()>
 where
     F: Fn(Request) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Response> + Send + 'static,
@@ -147,7 +162,10 @@ where
     let acceptor = TlsAcceptor::from(config);
     let handler = Arc::new(handler);
     loop {
-        let (stream, _peer) = listener.accept().await.context("接続の受付に失敗しました")?;
+        let (stream, _peer) = listener
+            .accept()
+            .await
+            .context("接続の受付に失敗しました")?;
         let acceptor = acceptor.clone();
         let handler = handler.clone();
         tokio::spawn(async move {
@@ -202,7 +220,10 @@ where
         if buf.len() > MAX_HEADER_BYTES {
             return Err(anyhow!("リクエストヘッダが大きすぎます"));
         }
-        let n = stream.read(&mut chunk).await.context("リクエスト読み取りに失敗しました")?;
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .context("リクエスト読み取りに失敗しました")?;
         if n == 0 {
             return Err(anyhow!("接続が閉じられました"));
         }
@@ -236,7 +257,10 @@ where
     // ヘッダと一緒に届いている分を先に取り、残りを読み切る。
     let mut body: Vec<u8> = buf[header_end..].to_vec();
     while body.len() < content_length {
-        let n = stream.read(&mut chunk).await.context("ボディ読み取りに失敗しました")?;
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .context("ボディ読み取りに失敗しました")?;
         if n == 0 {
             return Err(anyhow!("ボディの途中で接続が閉じられました"));
         }
@@ -318,8 +342,7 @@ async fn request(
     let stream = TcpStream::connect((ip, port))
         .await
         .with_context(|| format!("接続できません: {}:{}", ip, port))?;
-    let name = ServerName::try_from(server_name.to_string())
-        .context("サーバ名の形式が不正です")?;
+    let name = ServerName::try_from(server_name.to_string()).context("サーバ名の形式が不正です")?;
     let mut tls = connector
         .connect(name, stream)
         .await

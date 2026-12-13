@@ -289,7 +289,9 @@ impl AgentConfig {
 
     /// ボリュームの LUKS 実体ファイル（`<volumes_dir>/.backing/<名前>.luks`）。
     pub fn volume_backing_path(&self, name: &str) -> PathBuf {
-        self.volumes_dir().join(".backing").join(format!("{}.luks", name))
+        self.volumes_dir()
+            .join(".backing")
+            .join(format!("{}.luks", name))
     }
 
     /// ボリュームの一時マウント先（`<volumes_dir>/.tmp/<名前>`）。
@@ -335,11 +337,74 @@ impl AgentConfig {
         self.state_dir.join("cloudflared").join("token")
     }
 
+    /// チャンク索引 DB の置き場（`<volumes_dir>/.shardindex/<名前>.sqlite3`）。
+    ///
+    /// そのノードが保持するチャンクの索引（ファイル ID・番号・大きさ・
+    /// ハッシュ）を SQLite で持つ。置き場（`.shards/`）の外に置くのは、
+    /// バックアップの退避 tar が置き場を対象にするためで、索引は
+    /// 再構築可能な派生データとして退避対象にしない
+    /// （CHUNK-DB-DESIGN.md 参照）。
+    pub fn shard_index_path(&self, name: &str) -> PathBuf {
+        self.volumes_dir()
+            .join(".shardindex")
+            .join(format!("{}.sqlite3", name))
+    }
+
+    /// ライトバックジャーナルの置き場（`<volumes_dir>/.shardjournal/<名前>.journal`）。
+    ///
+    /// 未反映の書き込み（暗号化済みチャンク）を追記するファイル。
+    /// 置き場（`.shards/`）の外に置くのは索引 DB と同じ理由で、
+    /// バックアップの退避 tar の対象にしない（close 時は必ず空に
+    /// なるため、退避・復元にジャーナルは要らない）。
+    /// 設計は SHARD-WRITEBACK.md 参照。
+    pub fn shard_journal_path(&self, name: &str) -> PathBuf {
+        self.volumes_dir()
+            .join(".shardjournal")
+            .join(format!("{}.journal", name))
+    }
+
+    /// 直接書き込み（大きいチャンク）のステージング置き場
+    /// （`<volumes_dir>/.shardstaging/<名前>/`）。
+    ///
+    /// 大きいチャンクの実体は、ジャーナルを経由せずまずここへ
+    /// 書かれ、反映時に fsync 済みになってから実体の置き場へ
+    /// rename で繰り入れられる（SHARD-DIRECT-WRITE-DESIGN.md）。
+    /// 置き場（`.shards/`）の外に置くのはジャーナル・索引 DB と
+    /// 同じ理由で、バックアップの退避 tar の対象にしない
+    /// （close 時は必ず空になる）。
+    pub fn shard_staging_dir(&self, name: &str) -> PathBuf {
+        self.volumes_dir().join(".shardstaging").join(name)
+    }
+
+    /// ステージング中の実体 1 個のパス
+    /// （`<volumes_dir>/.shardstaging/<名前>/<ファイルID>/<番号>.staging`）。
+    pub fn shard_staging_path(&self, name: &str, file_id: u64, index: u64) -> PathBuf {
+        self.shard_staging_dir(name)
+            .join(file_id.to_string())
+            .join(format!("{}.staging", index))
+    }
+
+    /// 分散ボリュームの配置記録の置き場（状態ディレクトリ配下、
+    /// `shard-placement/<名前>.json`）。
+    ///
+    /// ゲートウェイが保持する「チャンク→保持ノード」の記録で、
+    /// マニフェスト保存と同じ同期点で fsync 付きで保存する
+    /// （分散配置ステージ2）。実体の置き場（`.shards/`）の外に
+    /// 置くのは、配置記録がゲートウェイ固有の情報であり、
+    /// バックアップの退避 tar の対象にしないため。
+    pub fn shard_placement_path(&self, name: &str) -> PathBuf {
+        self.state_dir
+            .join("shard-placement")
+            .join(format!("{}.json", name))
+    }
+
     /// 暗号化マニフェストの置き場（`<volumes_dir>/.shardmeta/<名前>.enc`）。
     ///
     /// 主ノードが書き、複製ノードは同じ暗号文をそのまま保持する。
     pub fn shard_manifest_path(&self, name: &str) -> PathBuf {
-        self.volumes_dir().join(".shardmeta").join(format!("{}.enc", name))
+        self.volumes_dir()
+            .join(".shardmeta")
+            .join(format!("{}.enc", name))
     }
 
     /// バックアップ書き戻し中の一時ファイル（フェーズ4）。

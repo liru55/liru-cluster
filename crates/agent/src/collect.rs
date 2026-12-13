@@ -41,6 +41,7 @@ pub async fn collect_report(
         agent_port: config.port,
         volumes,
         shard_volumes: shards.shard_reports(),
+        boot_id: shards.boot_id().to_string(),
     })
 }
 

@@ -12,10 +12,13 @@
 //!
 //! 使い方: `liru-cluster-agent <init|run> --config <path>`
 
+mod chunkdb;
 mod collect;
 mod docker;
 mod shard;
 mod shardfs;
+mod shardplace;
+mod shardjournal;
 mod shardstore;
 mod tunnel;
 mod volume;
@@ -77,10 +80,7 @@ fn init(args: &[String]) -> Result<()> {
     std::fs::create_dir_all(&config.state_dir).context("状態ディレクトリを作れません")?;
 
     if config.key_path().exists() && config.csr_path().exists() {
-        println!(
-            "既に生成済みです: csr={}",
-            config.csr_path().display()
-        );
+        println!("既に生成済みです: csr={}", config.csr_path().display());
         return Ok(());
     }
 
@@ -106,8 +106,11 @@ fn init(args: &[String]) -> Result<()> {
         .serialize_request(&key)
         .context("CSR の生成に失敗しました")?;
     write_secret(&config.key_path(), &key.serialize_pem())?;
-    std::fs::write(config.csr_path(), csr.pem().context("CSR の PEM 化に失敗しました")?)
-        .with_context(|| format!("CSR を書けません: {}", config.csr_path().display()))?;
+    std::fs::write(
+        config.csr_path(),
+        csr.pem().context("CSR の PEM 化に失敗しました")?,
+    )
+    .with_context(|| format!("CSR を書けません: {}", config.csr_path().display()))?;
     println!(
         "生成しました: key={} csr={}",
         config.key_path().display(),
@@ -157,12 +160,16 @@ async fn run(args: &[String]) -> Result<()> {
     let serve_config = Arc::new(config.clone());
     let serve_tls = client_tls.clone();
     let serve_shards = shard_manager.clone();
-    let mut serve_task = tokio::spawn(http::serve(listener, server_tls, move |request: Request| {
-        let config = serve_config.clone();
-        let client_tls = serve_tls.clone();
-        let shards = serve_shards.clone();
-        async move { handle_request(&config, client_tls, controller_ip, shards, request).await }
-    }));
+    let mut serve_task = tokio::spawn(http::serve(
+        listener,
+        server_tls,
+        move |request: Request| {
+            let config = serve_config.clone();
+            let client_tls = serve_tls.clone();
+            let shards = serve_shards.clone();
+            async move { handle_request(config, client_tls, controller_ip, shards, request).await }
+        },
+    ));
 
     // 定期報告ループ。失敗しても落ちず、次の周期で再試行する。
     let interval = Duration::from_secs(config.report_interval_secs.max(5));
@@ -207,6 +214,43 @@ async fn report_once(
             String::from_utf8_lossy(&body)
         ));
     }
+    // 報告が成功したので、シャード報告の差分基準を進める。
+    // 応答に再送要求（resync_shard_volumes）があれば、その
+    // ボリュームは次回を全件にする。旧版コントローラの応答
+    // （要求なし）でも、基準の進行自体は同じに行う。
+    let resync: Vec<String> = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("resync_shard_volumes")
+                .and_then(|list| list.as_array().cloned())
+        })
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    shards.note_report_outcome(&resync);
+    // 分散ボリュームのゲートウェイ向けノード状態（配置計算の
+    // 材料の更新）が応答にあれば取り込む（分散配置ステージ2）。
+    // 旧版コントローラの応答には含まれないため、その場合は何も
+    // しない（作成時に渡された初期材料のまま縮退継続する）。
+    let node_states: Vec<liru_cluster_common::types::ShardVolumeNodeStates> =
+        serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("shard_node_states")
+                    .and_then(|list| {
+                        serde_json::from_value::<
+                            Vec<liru_cluster_common::types::ShardVolumeNodeStates>,
+                        >(list.clone())
+                        .ok()
+                    })
+            })
+            .unwrap_or_default();
+    shards.update_distributed_node_states(&node_states);
     Ok(())
 }
 
@@ -217,7 +261,7 @@ async fn report_once(
 /// 操作が成功したら、その場で 1 回報告を送り直し、台帳のコンテナ状態を
 /// 次の定期報告を待たずに実状態へ寄せる。
 async fn handle_request(
-    config: &AgentConfig,
+    config: Arc<AgentConfig>,
     client_tls: Arc<rustls::ClientConfig>,
     controller_ip: IpAddr,
     shards: Arc<shard::ShardManager>,
@@ -244,18 +288,28 @@ async fn handle_request(
     let response = if request.path.starts_with("/shard-volumes") {
         shards.route_controller(&request).await
     } else if request.path.starts_with("/tunnel") {
-        route_tunnel_op(config, &request).await
+        route_tunnel_op(&config, &request).await
     } else if request.path.starts_with("/volumes") {
-        route_volume_op(config, &request).await
+        route_volume_op(&config, &request).await
     } else {
         route_container_op(&request).await
     };
     // 状態を変える操作が成功したら、台帳同期のために即時報告する
     // （失敗しても定期報告が追いつくため、ここでの失敗は無視する）。
+    // 応答を返す前に待たない: 報告の組み立てが重いとき（大きい
+    // shard ボリュームの使用量走査など）に操作応答ごと遅れるため、
+    // 別タスクで送る（2026-12-11 の取り込み再開時に判明）。
     if request.method == "POST" && (200..300).contains(&response.status) {
-        if let Err(err) = report_once(config, client_tls, controller_ip, &shards).await {
-            eprintln!("操作後の即時報告に失敗しました（定期報告で追いつきます）: {:#}", err);
-        }
+        let config = config.clone();
+        let shards = shards.clone();
+        tokio::spawn(async move {
+            if let Err(err) = report_once(&config, client_tls, controller_ip, &shards).await {
+                eprintln!(
+                    "操作後の即時報告に失敗しました（定期報告で追いつきます）: {:#}",
+                    err
+                );
+            }
+        });
     }
     response
 }
@@ -270,32 +324,22 @@ async fn route_tunnel_op(config: &AgentConfig, request: &Request) -> Response {
             let op: TunnelConfigOp = match serde_json::from_slice(&request.body) {
                 Ok(op) => op,
                 Err(err) => {
-                    return Response::json(
-                        400,
-                        &serde_json::json!({"error": err.to_string()}),
-                    );
+                    return Response::json(400, &serde_json::json!({"error": err.to_string()}));
                 }
             };
             if op.token.trim().is_empty() {
-                return Response::json(
-                    400,
-                    &serde_json::json!({"error": "トークンが空です"}),
-                );
+                return Response::json(400, &serde_json::json!({"error": "トークンが空です"}));
             }
             match tunnel::configure_tunnel(config, &op.token).await {
                 Ok(status) => Response::json(200, &status),
-                Err(err) => Response::json(
-                    500,
-                    &serde_json::json!({"error": format!("{:#}", err)}),
-                ),
+                Err(err) => {
+                    Response::json(500, &serde_json::json!({"error": format!("{:#}", err)}))
+                }
             }
         }
         ("GET", "/tunnel/status") => match tunnel::tunnel_status(config).await {
             Ok(status) => Response::json(200, &status),
-            Err(err) => Response::json(
-                500,
-                &serde_json::json!({"error": format!("{:#}", err)}),
-            ),
+            Err(err) => Response::json(500, &serde_json::json!({"error": format!("{:#}", err)})),
         },
         _ => Response::json(404, &serde_json::json!({"error": "not found"})),
     }
@@ -325,7 +369,10 @@ async fn route_container_op(request: &Request) -> Response {
         return Response::json(404, &serde_json::json!({"error": "not found"}));
     };
     if !valid_container_name(name) {
-        return Response::json(400, &serde_json::json!({"error": "コンテナ名が規則に合いません"}));
+        return Response::json(
+            400,
+            &serde_json::json!({"error": "コンテナ名が規則に合いません"}),
+        );
     }
 
     match (request.method.as_str(), action) {
@@ -390,7 +437,10 @@ async fn route_volume_op(config: &AgentConfig, request: &Request) -> Response {
         return Response::json(404, &serde_json::json!({"error": "not found"}));
     };
     if !valid_volume_name(name) {
-        return Response::json(400, &serde_json::json!({"error": "ボリューム名が規則に合いません"}));
+        return Response::json(
+            400,
+            &serde_json::json!({"error": "ボリューム名が規則に合いません"}),
+        );
     }
     // バックアップの読み取り系は GET（フェーズ4）。
     if request.method == "GET" {
@@ -409,7 +459,10 @@ async fn route_volume_op(config: &AgentConfig, request: &Request) -> Response {
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(0);
                 match volume::backup_read(config, name, offset, len) {
-                    Ok(bytes) => Response { status: 200, body: bytes },
+                    Ok(bytes) => Response {
+                        status: 200,
+                        body: bytes,
+                    },
                     Err(err) => {
                         Response::json(500, &serde_json::json!({"error": format!("{:#}", err)}))
                     }

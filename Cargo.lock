@@ -485,6 +485,7 @@ dependencies = [
  "libc",
  "liru-cluster-common",
  "rcgen",
+ "rusqlite",
  "rustls",
  "rustls-pki-types",
  "serde",
