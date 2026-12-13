@@ -42,6 +42,26 @@ type ShardSyncSummary = {
   overall: string;
 };
 
+/** シャードボリュームのノード別分布（台帳の shards 表から導出）。 */
+type ShardNodeDistribution = {
+  node_name: string;
+  /** primary / replica。 */
+  role: string;
+  chunks: number;
+  /** そのノードに置かれている実体の合計（バイト、暗号化済み）。 */
+  bytes: number;
+};
+
+/** シャードボリュームの dirty 状態（ライトバックジャーナルの未反映分）。 */
+type ShardDirtyState = {
+  manifest_dirty: boolean;
+  last_persist_unix: number | null;
+  dirty_chunks: number;
+  dirty_bytes: number;
+  oldest_dirty_age_secs: number | null;
+  last_flush_unix: number | null;
+};
+
 /** コントローラ台帳のボリューム 1 件（フェーズ3）。 */
 type VolumeRecord = {
   id: number;
@@ -61,6 +81,10 @@ type VolumeRecord = {
   used_by: string[];
   /** 同期状態の集計（shard のみ。旧応答では欠ける）。 */
   shard_sync?: ShardSyncSummary | null;
+  /** ノード別分布（shard のみ。旧応答では欠ける）。 */
+  shard_distribution?: ShardNodeDistribution[] | null;
+  /** dirty 状態（shard のみ。報告がまだ無い場合は欠ける）。 */
+  shard_dirty?: ShardDirtyState | null;
 };
 
 /** バックエンドの取得状態。 */
@@ -79,6 +103,14 @@ const loadError: WebRef<string> = webRef("");
 function fmtBytes(bytes: number | null): string {
   if (bytes == null) return "—";
   return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+}
+
+/** バイト数を、大きさに合わせて単位を切り替えて表記する（分布セル用）。 */
+function fmtBytesFine(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
 }
 
 /** RFC 3339 の時刻をローカル表記にする。 */
@@ -293,12 +325,51 @@ function volumeSyncCell(volume: VolumeRecord): WebVNode {
       : summary.overall === "pending"
         ? "badge badge-stale"
         : "badge badge-stopped";
-  return el(
-    "td",
-    {},
+  const children: (WebVNode | string)[] = [
     el("span", { class: badgeClass }, t(summary.overall)),
     t(` ${summary.synced}/${summary.total}`),
-  );
+  ];
+  // ライトバックの未反映分がある場合は、その旨も出す
+  // （未反映分は「保存済み」ではないため、同期済み表示と分けて見せる）。
+  const dirty = volume.shard_dirty;
+  if (dirty && (dirty.dirty_chunks > 0 || dirty.manifest_dirty)) {
+    const parts: string[] = [];
+    if (dirty.dirty_chunks > 0) {
+      parts.push(`未反映 ${dirty.dirty_chunks} チャンク · ${fmtBytesFine(dirty.dirty_bytes)}`);
+    }
+    if (dirty.manifest_dirty) {
+      parts.push("マニフェスト未保存");
+    }
+    children.push(
+      el("div", { class: "loc-sub" }, el("span", { class: "badge badge-stale" }, t(parts.join("／")))),
+    );
+  }
+  return el("td", {}, ...children);
+}
+
+/**
+ * ボリュームの分布セル：shard のみ。ノードごとに「何チャンク・何バイト
+ * 置かれているか」を出す。正本は全件、複製は同期済み分だけを数える
+ * （台帳側の集計規則）。分布が無い（旧コントローラ）場合は「不明」。
+ */
+function volumeDistributionCell(volume: VolumeRecord): WebVNode {
+  if (volume.kind !== "shard") {
+    return el("td", {}, t("—"));
+  }
+  const distribution = volume.shard_distribution;
+  if (!distribution) {
+    return el("td", {}, el("span", { class: "badge badge-stopped" }, t("不明")));
+  }
+  const lines = distribution.map((entry, i) => {
+    const label =
+      entry.role === "replica" ? `${entry.node_name}（同期済み）` : entry.node_name;
+    return el(
+      "div",
+      i === 0 ? {} : { class: "loc-sub" },
+      t(`${label} ${entry.chunks} チャンク · ${fmtBytesFine(entry.bytes)}`),
+    );
+  });
+  return el("td", {}, ...lines);
 }
 
 /** ボリューム 1 行。 */
@@ -321,6 +392,7 @@ function volumeRow(volume: VolumeRecord): WebVNode {
     ),
     volumeLocationCell(volume),
     volumeSyncCell(volume),
+    volumeDistributionCell(volume),
     el("td", { class: "num" }, t(fmtBytes(volume.size_bytes))),
     el(
       "td",
@@ -382,6 +454,7 @@ function volumesSection(): WebVNode {
             el("th", {}, t("名前")),
             el("th", {}, t("所在")),
             el("th", {}, t("同期")),
+            el("th", {}, t("分布")),
             el("th", { class: "num" }, t("容量")),
             el("th", {}, t("使用量")),
             el("th", {}, t("状態（実体 / 台帳）")),
