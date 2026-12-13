@@ -918,6 +918,59 @@ pub struct ShardChunkDelete {
     pub index: Option<u64>,
 }
 
+/// 一括転送の対象キー（ファイル ID と番号の組）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct ShardChunkKey {
+    /// ファイル識別子。
+    pub file_id: u64,
+    /// ファイル内シャード番号（0 始まり）。
+    pub index: u64,
+}
+
+/// シャードの一括保存（小さいチャンクのまとめ転送、
+/// DISTRIBUTED-SHARD-ROLLOUT.md 第13節の前提3）。
+///
+/// 1 件ずつの配送では、31万件規模のボリュームで往復の
+/// 固定費が支配的になるため、複数チャンクを 1 リクエストに
+/// まとめる。受け側は保存できた分だけを
+/// [`ShardChunkBatchPutResult`] で返す（途中失敗でも、保存
+/// できた分は数える）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardChunkBatchPut {
+    /// 保存するシャード群。
+    pub chunks: Vec<ShardChunkPut>,
+}
+
+/// 一括保存の結果（保存できたキー）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ShardChunkBatchPutResult {
+    /// 保存できたキー。
+    pub stored: Vec<ShardChunkKey>,
+}
+
+/// シャードの一括取得の要求（まとめ転送）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardChunksFetch {
+    /// 取得するキー群。
+    pub keys: Vec<ShardChunkKey>,
+}
+
+/// 一括取得の結果。取れた分だけが入る（無いキーは入らない。
+/// 呼び出し側は「入っていない＝取れなかった」として扱う）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ShardChunksFetchResult {
+    /// 取得できたシャード群。
+    pub chunks: Vec<ShardChunkPut>,
+}
+
+/// シャードの一括削除（まとめ転送）。削除は冪等なため、
+/// 結果は成功可否だけを返す。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShardChunkBatchDelete {
+    /// 削除するシャード群。
+    pub deletes: Vec<ShardChunkDelete>,
+}
+
 /// 複製ノードが保持しているシャード 1 個分（一覧応答用）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ShardHeldChunk {

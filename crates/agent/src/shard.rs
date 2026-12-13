@@ -468,6 +468,55 @@ impl DistributedState {
             .map(|entry| entry.nodes.clone())
     }
 
+    /// リバランスの記録切替をまとめて適用し、配置記録を
+    /// 1 回だけ保存する（サイクル単位保存、
+    /// DISTRIBUTED-SHARD-ROLLOUT.md 第13節の前提1）。
+    ///
+    /// 移動 1 件ごとに全体保存（emdash-host-archive では
+    /// 約42MB）し直すのをやめるための受け口。呼び出し側は、
+    /// 全移動分の「取得→照合→配送→読み戻し照合」を先に済ませ
+    /// てから、このメソッドで記録を切り替える。前提（記録の
+    /// ハッシュ・保持集合）が変わっていた移動は適用せずに
+    /// 見送る（移動先にできたコピーは目標外の良いコピーとして
+    /// 修復の残骸掃除が扱う）。
+    ///
+    /// 戻り値は実際に切り替えた移動。保存に失敗した場合は
+    /// `Err` を返し、呼び出し側は旧コピーの削除へ進んでは
+    /// いけない（ディスク上の記録はまだ移動元を指しており、
+    /// 実体も移動元に残っている必要がある。メモリ上の記録は
+    /// 切り替え済みだが、再起動でディスクの記録に戻り、移動先
+    /// のコピーは残骸掃除で収束する）。
+    pub fn apply_rebalance_switches(
+        &self,
+        moves: &[crate::shardplace::PlannedMove],
+    ) -> Result<Vec<crate::shardplace::PlannedMove>> {
+        let mut placement = self.placement.lock().unwrap();
+        let mut applied: Vec<crate::shardplace::PlannedMove> = Vec::new();
+        for mv in moves {
+            let Some(entry) = placement.chunks.get_mut(&mv.key) else {
+                continue;
+            };
+            if entry.hash != mv.hash
+                || !entry.nodes.iter().any(|n| n == &mv.from)
+                || entry.nodes.iter().any(|n| n == &mv.to)
+            {
+                continue;
+            }
+            for node in entry.nodes.iter_mut() {
+                if *node == mv.from {
+                    *node = mv.to.clone();
+                }
+            }
+            applied.push(mv.clone());
+        }
+        if !applied.is_empty() {
+            placement
+                .save(&self.placement_path)
+                .context("配置記録の一括保存に失敗")?;
+        }
+        Ok(applied)
+    }
+
     /// 配置記録の 1 チャンク分を登録・差し替える（修復の判断
     /// 結果を反映するときに使う。配置記録に無いチャンクの新規
     /// 登録もここで行う）。
@@ -2110,6 +2159,37 @@ fn gateway_registration_needed(
     }
 }
 
+/// 一括転送の 1 リクエストあたりの件数上限（前提3）。
+const BATCH_MAX_ITEMS: usize = 128;
+
+/// 一括転送の 1 リクエストあたりの大きさ上限（材料の大きさ
+/// の合計。チャンク実体は最大でも 2MiB＋Base64 の膨らみ程度
+/// で、HTTP 層の上限 256MiB には十分な余裕を持たせる）。
+const BATCH_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// 一括転送の窓割り：材料の大きさ列を、件数上限と大きさ
+/// 上限の両方を守る [開始, 終了) の窓へ切る純粋関数。
+/// 1 件が大きさ上限を超える場合は、その 1 件だけで窓を作る
+/// （落とさずに送るため）。
+fn batch_windows(sizes: &[usize]) -> Vec<(usize, usize)> {
+    let mut windows = Vec::new();
+    let mut start = 0usize;
+    let mut bytes = 0usize;
+    for (i, size) in sizes.iter().enumerate() {
+        let count = i - start;
+        if count > 0 && (count >= BATCH_MAX_ITEMS || bytes + size > BATCH_MAX_BYTES) {
+            windows.push((start, i));
+            start = i;
+            bytes = 0;
+        }
+        bytes += size;
+    }
+    if start < sizes.len() {
+        windows.push((start, sizes.len()));
+    }
+    windows
+}
+
 fn peer_request_allowed(entry: &RegistryEntry, peer_name: Option<&str>, method: &str) -> bool {
     let is_peer = entry
         .peer
@@ -3609,6 +3689,102 @@ impl ShardManager {
                     Err(e) => error_response(500, &format!("チャンクの削除に失敗: {e:#}")),
                 }
             }
+            ("POST", "chunks-batch") => {
+                // 一括保存（前提3）。受け取りの可否は 1 件版と
+                // 同じ（保持側だけ）。1 件の失敗で全体を落とさず、
+                // 保存できたキーだけを返す（呼び出し側は返らな
+                // かった分を未達として扱う）。
+                if entry.role != "replica" && entry.role != "holder" {
+                    return error_response(409, "主ボリュームはチャンクを受け取りません");
+                }
+                let Ok(batch) = serde_json::from_slice::<ShardChunkBatchPut>(&req.body) else {
+                    return error_response(400, "リクエストボディが不正です");
+                };
+                let mut stored = Vec::new();
+                for put in &batch.chunks {
+                    let Ok(raw) = shardstore::decode_b64(&put.data_b64) else {
+                        eprintln!(
+                            "一括保存: チャンクデータが不正です（{}: {}/{}）",
+                            volume_name, put.file_id, put.index
+                        );
+                        continue;
+                    };
+                    match shardstore::put_chunk_raw(
+                        &self.config,
+                        volume_name,
+                        put.file_id,
+                        put.index,
+                        &raw,
+                    ) {
+                        Ok(()) => stored.push(ShardChunkKey {
+                            file_id: put.file_id,
+                            index: put.index,
+                        }),
+                        Err(e) => {
+                            eprintln!(
+                                "一括保存: チャンクの保存に失敗（{}: {}/{}）: {e:#}",
+                                volume_name, put.file_id, put.index
+                            );
+                        }
+                    }
+                }
+                Response::json(200, &ShardChunkBatchPutResult { stored })
+            }
+            ("POST", "chunks-fetch") => {
+                // 一括取得（前提3）。読み取りのため、役割の制限は
+                // 1 件版の GET と同じにしない（認可は
+                // peer_request_allowed が POST＝登録された相手
+                // 本人に限っている。まとめ転送の利用側はすべて
+                // 相手本人として届く経路だけ）。
+                let Ok(fetch) = serde_json::from_slice::<ShardChunksFetch>(&req.body) else {
+                    return error_response(400, "リクエストボディが不正です");
+                };
+                let mut chunks = Vec::new();
+                for key in &fetch.keys {
+                    match shardstore::get_chunk_raw(
+                        &self.config,
+                        volume_name,
+                        key.file_id,
+                        key.index,
+                    ) {
+                        Ok(Some(raw)) => chunks.push(ShardChunkPut {
+                            file_id: key.file_id,
+                            index: key.index,
+                            data_b64: shardstore::encode_b64(&raw),
+                        }),
+                        Ok(None) => {}
+                        Err(e) => {
+                            eprintln!(
+                                "一括取得: チャンクの読込に失敗（{}: {}/{}）: {e:#}",
+                                volume_name, key.file_id, key.index
+                            );
+                        }
+                    }
+                }
+                Response::json(200, &ShardChunksFetchResult { chunks })
+            }
+            ("POST", "delete-batch") => {
+                // 一括削除（前提3）。可否は 1 件版と同じ。削除は
+                // 冪等なため、個別の失敗はログに残して処理を
+                // 続け、全体としては成功を返す（残った分は次の
+                // 同期サイクルの計画に再び載る）。
+                if entry.role != "replica" && entry.role != "holder" {
+                    return error_response(409, "主ボリュームは削除指示を受け取りません");
+                }
+                let Ok(batch) = serde_json::from_slice::<ShardChunkBatchDelete>(&req.body) else {
+                    return error_response(400, "リクエストボディが不正です");
+                };
+                for del in &batch.deletes {
+                    if let Err(e) = shardstore::delete_chunk_raw(&self.config, volume_name, del)
+                    {
+                        eprintln!(
+                            "一括削除: チャンクの削除に失敗（{}: {}/{:?}）: {e:#}",
+                            volume_name, del.file_id, del.index
+                        );
+                    }
+                }
+                Response::json(200, &serde_json::json!({ "ok": true }))
+            }
             ("GET", "list") => {
                 // 保持一覧は主・複製の両方が出す（修復で主が自分の欠けを
                 // 複製から埋めるためにも使う）。
@@ -3776,6 +3952,200 @@ impl ShardManager {
         Ok(())
     }
 
+    /// ピアへ JSON を POST し、ステータスとボディをそのまま
+    /// 返す（一括転送の互換判定用：旧版の相手は 404 を返す）。
+    /// 制限時間は [`ShardManager::peer_get`] と同じ。
+    async fn peer_post_status<T: Serialize>(
+        &self,
+        peer: &ShardPeer,
+        path: &str,
+        value: &T,
+    ) -> Result<(u16, Vec<u8>)> {
+        let ip: IpAddr = peer
+            .tailscale_ip
+            .parse()
+            .context("ピアの IP アドレスが不正です")?;
+        let response = run_with_peer_timeout(liru_cluster_common::http::post_json(
+            self.client_tls.clone(),
+            ip,
+            peer.agent_port,
+            &peer.name,
+            path,
+            value,
+        ))
+        .await
+        .map_err(|reason| anyhow!(reason))?;
+        response.context("ピアへの POST に失敗しました")
+    }
+
+    /// チャンクをまとめて保存する（前提3）。戻り値は保存できた
+    /// キーの集合（返らなかった分は未達として扱う）。
+    ///
+    /// 旧版の相手（一括エンドポイントが無い＝404）には 1 件
+    /// ずつの配送へ倒す（配備の過渡期の互換）。それ以外の失敗
+    /// は、その窓分を丸ごと未達として扱う（次のサイクルで
+    /// 計画に再び載る）。
+    async fn peer_put_chunks(
+        &self,
+        peer: &ShardPeer,
+        base: &str,
+        puts: &[ShardChunkPut],
+    ) -> std::collections::HashSet<(u64, u64)> {
+        let sizes: Vec<usize> = puts.iter().map(|p| p.data_b64.len()).collect();
+        let mut stored = std::collections::HashSet::new();
+        for (start, end) in batch_windows(&sizes) {
+            let window = &puts[start..end];
+            let batch = ShardChunkBatchPut {
+                chunks: window.to_vec(),
+            };
+            match self
+                .peer_post_status(peer, &format!("{base}/chunks-batch"), &batch)
+                .await
+            {
+                Ok((200, body)) => {
+                    if let Ok(result) =
+                        serde_json::from_slice::<ShardChunkBatchPutResult>(&body)
+                    {
+                        for key in result.stored {
+                            stored.insert((key.file_id, key.index));
+                        }
+                    }
+                }
+                Ok((404, _)) => {
+                    // 旧版の相手：一括が無いため 1 件ずつ送る。
+                    for put in window {
+                        if self
+                            .peer_post(peer, &format!("{base}/chunks"), put)
+                            .await
+                            .is_ok()
+                        {
+                            stored.insert((put.file_id, put.index));
+                        }
+                    }
+                }
+                Ok((status, body)) => {
+                    eprintln!(
+                        "一括保存: ピア {} がステータス {} を返しました: {}",
+                        peer.name,
+                        status,
+                        String::from_utf8_lossy(&body)
+                    );
+                }
+                Err(e) => {
+                    eprintln!("一括保存: ピア {} への配送に失敗: {e:#}", peer.name);
+                }
+            }
+        }
+        stored
+    }
+
+    /// チャンクをまとめて取得する（前提3）。戻り値は取れた分
+    /// だけの対応表（キーが無い＝取れなかった）。
+    ///
+    /// 旧版の相手には 1 件ずつの取得へ倒す。
+    async fn peer_fetch_chunks(
+        &self,
+        peer: &ShardPeer,
+        base: &str,
+        keys: &[(u64, u64)],
+    ) -> HashMap<(u64, u64), Vec<u8>> {
+        let sizes: Vec<usize> = keys.iter().map(|_| 64usize).collect();
+        let mut found: HashMap<(u64, u64), Vec<u8>> = HashMap::new();
+        for (start, end) in batch_windows(&sizes) {
+            let window = &keys[start..end];
+            let fetch = ShardChunksFetch {
+                keys: window
+                    .iter()
+                    .map(|(file_id, index)| ShardChunkKey {
+                        file_id: *file_id,
+                        index: *index,
+                    })
+                    .collect(),
+            };
+            match self
+                .peer_post_status(peer, &format!("{base}/chunks-fetch"), &fetch)
+                .await
+            {
+                Ok((200, body)) => {
+                    if let Ok(result) =
+                        serde_json::from_slice::<ShardChunksFetchResult>(&body)
+                    {
+                        for chunk in result.chunks {
+                            if let Ok(raw) = shardstore::decode_b64(&chunk.data_b64) {
+                                found.insert((chunk.file_id, chunk.index), raw);
+                            }
+                        }
+                    }
+                }
+                Ok((404, _)) => {
+                    // 旧版の相手：一括が無いため 1 件ずつ取る。
+                    for (file_id, index) in window {
+                        let path = format!("{base}/chunks/{}/{}", file_id, index);
+                        if let Ok(value) =
+                            self.peer_get::<serde_json::Value>(peer, &path).await
+                        {
+                            if let Some(raw) = value
+                                .get("data_b64")
+                                .and_then(|v| v.as_str())
+                                .and_then(|text| shardstore::decode_b64(text).ok())
+                            {
+                                found.insert((*file_id, *index), raw);
+                            }
+                        }
+                    }
+                }
+                Ok((status, body)) => {
+                    eprintln!(
+                        "一括取得: ピア {} がステータス {} を返しました: {}",
+                        peer.name,
+                        status,
+                        String::from_utf8_lossy(&body)
+                    );
+                }
+                Err(e) => {
+                    eprintln!("一括取得: ピア {} からの取得に失敗: {e:#}", peer.name);
+                }
+            }
+        }
+        found
+    }
+
+    /// チャンクをまとめて削除する（前提3）。旧版の相手には
+    /// 1 件ずつへ倒す。
+    async fn peer_delete_chunks(
+        &self,
+        peer: &ShardPeer,
+        base: &str,
+        deletes: &[ShardChunkDelete],
+    ) -> Result<()> {
+        let sizes: Vec<usize> = deletes.iter().map(|_| 64usize).collect();
+        for (start, end) in batch_windows(&sizes) {
+            let window = &deletes[start..end];
+            let batch = ShardChunkBatchDelete {
+                deletes: window.to_vec(),
+            };
+            match self
+                .peer_post_status(peer, &format!("{base}/delete-batch"), &batch)
+                .await
+            {
+                Ok((200, _)) => {}
+                Ok((404, _)) => {
+                    for del in window {
+                        self.peer_post(peer, &format!("{base}/delete"), del).await?;
+                    }
+                }
+                Ok((status, body)) => {
+                    return Err(anyhow!(
+                        "ピアがステータス {status} を返しました: {}",
+                        String::from_utf8_lossy(&body)
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// 1ボリューム分の同期: 自分の欠けを複製から埋め、差分を複製へ送り、
     /// 最後に状態を取り直す。相手が落ちていれば静かに諦める（縮退継続）。
     pub async fn sync_volume(&self, runtime: &Arc<ShardRuntime>) {
@@ -3811,33 +4181,32 @@ impl ShardManager {
             (manifest.clone(), hash)
         };
         let plan = shardstore::plan_sync(&manifest_snapshot, &local_hash, &list);
+        // 送りはまとめて行う（前提3）。実体が読めない分は
+        // 今回は見送る（従来どおり）。未達があれば、状態を
+        // 確定させずに次回へ回す（従来は配送失敗で打ち切り）。
+        let mut puts: Vec<ShardChunkPut> = Vec::new();
         for (file_id, index) in &plan.pushes {
             let Ok(Some(raw)) =
                 shardstore::get_chunk_raw(&runtime.config, &runtime.name, *file_id, *index)
             else {
                 continue;
             };
-            let put = ShardChunkPut {
+            puts.push(ShardChunkPut {
                 file_id: *file_id,
                 index: *index,
                 data_b64: shardstore::encode_b64(&raw),
-            };
-            if self
-                .peer_post(peer, &format!("{base}/chunks"), &put)
-                .await
-                .is_err()
-            {
-                return; // 途中で落ちた。残りは次回。
+            });
+        }
+        if !puts.is_empty() {
+            let stored = self.peer_put_chunks(peer, &base, &puts).await;
+            if stored.len() < puts.len() {
+                return; // 未達がある。残りは次回。
             }
         }
-        for delete in &plan.deletes {
-            if self
-                .peer_post(peer, &format!("{base}/delete"), delete)
-                .await
-                .is_err()
-            {
-                return;
-            }
+        if !plan.deletes.is_empty()
+            && self.peer_delete_chunks(peer, &base, &plan.deletes).await.is_err()
+        {
+            return;
         }
         if plan.push_manifest {
             if let Ok(raw) = std::fs::read(runtime.config.shard_manifest_path(&runtime.name)) {
@@ -4056,62 +4425,101 @@ impl ShardManager {
             }
         }
         // ジョブの実行。実体の出所は「良いコピーを持つノード」
-        // （自ノード優先）。良いコピーがどこにも無いチャンクは
-        // 復元材料が無いため今回は諦める。
-        let mut raw_cache: HashMap<(u64, u64), Option<Vec<u8>>> = HashMap::new();
+        // （自ノード優先）。取得・配送とも、出所・宛先ごとに
+        // まとめて行う（前提3）。良いコピーがどこにも無い
+        // チャンクは復元材料が無いため今回は諦める。材料は
+        // 使う段で必ずハッシュを照合する（保持一覧の申告を
+        // 信じない）。
         let mut placement_changed = false;
-        for (key, hash, target) in &jobs {
-            if !raw_cache.contains_key(key) {
+        // 取得段：キーごとに出所を決め、出所ノードごとに
+        // まとめて取る。自ノードが出所なら置き場から読む。
+        let mut raws: HashMap<(u64, u64), Vec<u8>> = HashMap::new();
+        {
+            let mut fetch_groups: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+            let mut fetch_hash: HashMap<(u64, u64), String> = HashMap::new();
+            let mut seen_keys = std::collections::HashSet::new();
+            for (key, hash, _) in &jobs {
+                if !seen_keys.insert(*key) {
+                    continue;
+                }
                 let good = good_nodes(&held, *key, hash);
-                let raw = if good.iter().any(|name| name == &dist.self_name) {
-                    shardstore::get_chunk_raw(&runtime.config, &runtime.name, key.0, key.1)
-                        .ok()
-                        .flatten()
-                } else if let Some(source_name) = good.first() {
-                    let source = holders.iter().find(|p| &p.name == source_name);
-                    match source {
-                        Some(source) => {
-                            let path = format!("{base}/chunks/{}/{}", key.0, key.1);
-                            match self.peer_get::<serde_json::Value>(source, &path).await {
-                                Ok(value) => value
-                                    .get("data_b64")
-                                    .and_then(|v| v.as_str())
-                                    .and_then(|text| shardstore::decode_b64(text).ok()),
-                                Err(_) => None,
-                            }
+                if good.iter().any(|name| name == &dist.self_name) {
+                    if let Ok(Some(raw)) =
+                        shardstore::get_chunk_raw(&runtime.config, &runtime.name, key.0, key.1)
+                    {
+                        if shardstore::sha256_hex(&raw) == *hash {
+                            raws.insert(*key, raw);
                         }
-                        None => None,
+                    }
+                } else if let Some(source_name) = good.first() {
+                    fetch_groups
+                        .entry(source_name.clone())
+                        .or_default()
+                        .push(*key);
+                    fetch_hash.insert(*key, hash.clone());
+                }
+            }
+            for (source_name, keys) in &fetch_groups {
+                let Some(source) = holders.iter().find(|p| &p.name == source_name) else {
+                    continue;
+                };
+                let fetched = self.peer_fetch_chunks(source, &base, keys).await;
+                for (key, raw) in fetched {
+                    if fetch_hash
+                        .get(&key)
+                        .map(|hash| shardstore::sha256_hex(&raw) == *hash)
+                        .unwrap_or(false)
+                    {
+                        raws.insert(key, raw);
+                    }
+                }
+            }
+        }
+        // 配送段：宛先ごとにまとめて送る。自ノード宛はその場
+        // で置く。届いた分だけ保持一覧の写しへ反映する（後の
+        // 残骸掃除の判断材料を実態へ寄せるため）。
+        {
+            let mut put_groups: HashMap<String, Vec<ShardChunkPut>> = HashMap::new();
+            let mut put_hash: HashMap<String, HashMap<(u64, u64), String>> = HashMap::new();
+            for (key, hash, target) in &jobs {
+                let Some(raw) = raws.get(key) else {
+                    continue;
+                };
+                if *target == dist.self_name {
+                    if shardstore::put_chunk_raw(&runtime.config, &runtime.name, key.0, key.1, raw)
+                        .is_ok()
+                    {
+                        held.entry(target.clone())
+                            .or_default()
+                            .insert(*key, hash.clone());
                     }
                 } else {
-                    None
-                };
-                // ハッシュが合うものだけを材料にする。
-                let raw = raw.filter(|bytes| shardstore::sha256_hex(bytes) == *hash);
-                raw_cache.insert(*key, raw);
+                    put_groups
+                        .entry(target.clone())
+                        .or_default()
+                        .push(ShardChunkPut {
+                            file_id: key.0,
+                            index: key.1,
+                            data_b64: shardstore::encode_b64(raw),
+                        });
+                    put_hash
+                        .entry(target.clone())
+                        .or_default()
+                        .insert(*key, hash.clone());
+                }
             }
-            let Some(Some(raw)) = raw_cache.get(key) else {
-                continue;
-            };
-            let delivered = if *target == dist.self_name {
-                shardstore::put_chunk_raw(&runtime.config, &runtime.name, key.0, key.1, raw)
-                    .is_ok()
-            } else {
+            for (target, puts) in &put_groups {
                 let Some(peer) = holders.iter().find(|p| &p.name == target) else {
                     continue;
                 };
-                let put = ShardChunkPut {
-                    file_id: key.0,
-                    index: key.1,
-                    data_b64: shardstore::encode_b64(raw),
-                };
-                self.peer_post(peer, &format!("{base}/chunks"), &put)
-                    .await
-                    .is_ok()
-            };
-            if delivered {
-                held.entry(target.clone())
-                    .or_default()
-                    .insert(*key, hash.clone());
+                let stored = self.peer_put_chunks(peer, &base, puts).await;
+                for key in stored {
+                    if let Some(hash) = put_hash.get(target).and_then(|m| m.get(&key)) {
+                        held.entry(target.clone())
+                            .or_default()
+                            .insert(key, hash.clone());
+                    }
+                }
             }
         }
         // 配置記録の目標集合を実際の良いコピーへ寄せ、残骸掃除
@@ -4141,6 +4549,10 @@ impl ShardManager {
             dist.upsert_entry(&upsert.key, upsert.entry.clone());
             placement_changed = true;
         }
+        // 残骸掃除の実行：自ノード分はその場で消し、他ノード
+        // 分はノードごとにまとめて消す（前提3）。削除の判断
+        // ログは従来どおり 1 件ずつ残す（証拠性のため）。
+        let mut remote_deletes: HashMap<String, Vec<ShardChunkDelete>> = HashMap::new();
         for del in &plan.deletes {
             eprintln!(
                 "分散修復: 残骸掃除でコピーを消します（{}: {}/{}、ノード {}、理由 {:?}）",
@@ -4160,29 +4572,34 @@ impl ShardManager {
                         runtime.name, del.file_id, del.index
                     );
                 }
-            } else if let Some(peer) = holders.iter().find(|p| p.name == del.node) {
-                if let Err(e) = self
-                    .peer_post(
-                        peer,
-                        &format!("{base}/delete"),
-                        &ShardChunkDelete {
-                            file_id: del.file_id,
-                            index: Some(del.index),
-                        },
-                    )
-                    .await
-                {
-                    eprintln!(
-                        "分散修復: ノード {} の残骸掃除に失敗（{}: {}/{}）: {e:#}",
-                        del.node, runtime.name, del.file_id, del.index
-                    );
-                }
+            } else {
+                remote_deletes
+                    .entry(del.node.clone())
+                    .or_default()
+                    .push(ShardChunkDelete {
+                        file_id: del.file_id,
+                        index: Some(del.index),
+                    });
+            }
+        }
+        for (node, deletes) in &remote_deletes {
+            let Some(peer) = holders.iter().find(|p| &p.name == node) else {
+                continue;
+            };
+            if let Err(e) = self.peer_delete_chunks(peer, &base, deletes).await {
+                eprintln!(
+                    "分散修復: ノード {} の残骸掃除に失敗（{}: {} 件）: {e:#}",
+                    node,
+                    runtime.name,
+                    deletes.len()
+                );
             }
         }
         // リバランス（設計 §6.3）：修復で実態が揃った後に、
         // プール使用率の開きを縮めるコピー移動を行う。判断は
         // shardplace の純粋計算、実行はここ（移動の順序と
-        // 前提確認は execute_rebalance_move が担う）。
+        // 前提確認は prepare_rebalance_move と
+        // apply_rebalance_switches が担う）。
         self.rebalance_distributed(runtime, dist, &chunks, &held, &plan)
             .await;
         // マニフェストの写しを保持ノードへ配る（ハッシュが違う
@@ -4260,214 +4677,318 @@ impl ShardManager {
             placement.holders.clone()
         };
         let base = format!("/shards/{}", runtime.name);
-        let mut done = 0usize;
-        for mv in &plan.moves {
-            match self
-                .execute_rebalance_move(runtime, dist, &holders, &base, mv)
-                .await
-            {
-                Ok(true) => done += 1,
-                Ok(false) => {}
-                Err(e) => {
+        // 段1：全移動分の準備（取得→照合→配送→読み戻し照合を、
+        // 出所・宛先ごとにまとめて行う。前提3）。この段では
+        // 配置記録も旧コピーも触らないため、途中で止まっても
+        // 記録が指すコピーは無事で、移動先にできたコピーは
+        // 目標外の良いコピーとして残骸掃除が収束させる。
+        let prepared = self
+            .prepare_rebalance_moves(runtime, dist, &holders, &base, &plan.moves)
+            .await;
+        if prepared.is_empty() {
+            return;
+        }
+        // 段2：記録の切替をまとめて適用し、配置記録を 1 回だけ
+        // 保存する（サイクル単位保存。第12.6節の前提1：従来は
+        // 移動 1 件ごとに全体保存していた）。保存に失敗したら
+        // 旧コピーは消さない（ディスク上の記録は移動元を指し
+        // 続けており、実体も移動元に残っているのが安全側）。
+        let applied = match dist.apply_rebalance_switches(&prepared) {
+            Ok(applied) => applied,
+            Err(e) => {
+                eprintln!(
+                    "分散リバランス: 配置記録の一括保存に失敗（{}）。旧コピーは消さずに終えます: {e:#}",
+                    runtime.name
+                );
+                return;
+            }
+        };
+        // 段3：切り替えが保存できた移動についてだけ、旧コピー
+        // を消す（移動元ごとにまとめて。前提3）。失敗しても、
+        // 残った旧コピーは次のサイクルの残骸掃除が目標外の
+        // 良いコピーとして消す（記録は照合済みの移動先を指し
+        // ているため安全側）。
+        let peer_of = |name: &str| holders.iter().find(|p| p.name == name);
+        let mut remote_old: HashMap<String, Vec<ShardChunkDelete>> = HashMap::new();
+        for mv in &applied {
+            let del = ShardChunkDelete {
+                file_id: mv.file_id,
+                index: Some(mv.index),
+            };
+            if mv.from == dist.self_name {
+                if let Err(e) = shardstore::delete_chunk_raw(&runtime.config, &runtime.name, &del)
+                {
                     eprintln!(
-                        "分散リバランス: 移動の実行に失敗（{}: {}、{}→{}）: {e:#}",
-                        runtime.name, mv.key, mv.from, mv.to
+                        "分散リバランス: 旧コピーの削除に失敗（{}: {}、{}）: {e:#}",
+                        runtime.name, mv.key, mv.from
                     );
                 }
+            } else {
+                remote_old.entry(mv.from.clone()).or_default().push(del);
+            }
+            eprintln!(
+                "分散リバランス: 移動しました（{}: {}、{}→{}、{} バイト）",
+                runtime.name, mv.key, mv.from, mv.to, mv.size_bytes
+            );
+        }
+        for (node, deletes) in &remote_old {
+            let Some(peer) = peer_of(node) else {
+                continue;
+            };
+            if let Err(e) = self.peer_delete_chunks(peer, &base, deletes).await {
+                eprintln!(
+                    "分散リバランス: ノード {} の旧コピー削除に失敗（{}: {} 件）: {e:#}",
+                    node,
+                    runtime.name,
+                    deletes.len()
+                );
             }
         }
-        if done > 0 {
+        if !applied.is_empty() {
             eprintln!(
-                "分散リバランス: {done}/{} 件の移動を完了（{}）",
+                "分散リバランス: {}/{} 件の移動を完了（{}）",
+                applied.len(),
                 plan.moves.len(),
                 runtime.name
             );
         }
     }
 
-    /// リバランスの 1 件の移動を実行する。順序は設計 §6.3 の
-    /// とおり「送り先に実体を作って照合→配置記録を切り替えて
-    /// 保存→旧コピーを消す」で、どの段で止まっても良いコピーが
-    /// 最低 1 つ残る形にする。
+    /// リバランスの準備段を、移動の組ごとにまとめて行う
+    /// （前提3）：前提確認→出所ごとにまとめて取得→宛先ごとに
+    /// まとめて配送→宛先ごとにまとめて読み戻し照合、までを
+    /// 行う。配置記録の切替と旧コピーの削除は、呼び出し側が
+    /// 全移動分をまとめて行う（サイクル単位保存、
+    /// [`DistributedState::apply_rebalance_switches`] 参照）。
+    /// この段では記録も旧コピーも触らないため、途中で止まって
+    /// も良いコピーが最低 1 つ残る。
     ///
-    /// 戻り値：移動が完了したら `Ok(true)`、前提が変わっていて
-    /// 見送ったら `Ok(false)`（いずれもデータは無事）。
-    async fn execute_rebalance_move(
+    /// 戻り値：準備ができた移動（前提が変わった移動・材料が
+    /// 揃わなかった移動・照合に失敗した移動は含まない）。
+    async fn prepare_rebalance_moves(
         &self,
         runtime: &Arc<ShardRuntime>,
         dist: &Arc<DistributedState>,
         holders: &[ShardPeer],
         base: &str,
-        mv: &crate::shardplace::PlannedMove,
-    ) -> Result<bool> {
+        moves: &[crate::shardplace::PlannedMove],
+    ) -> Vec<crate::shardplace::PlannedMove> {
         let peer_of = |name: &str| holders.iter().find(|p| p.name == name);
         // 前提の確認：計画の後に配置記録が書き換えられていたら、
-        // この移動は古い前提なので見送る（記録は触らない）。
+        // その移動は古い前提なので見送る（記録は触らない）。
+        let mut candidates: Vec<crate::shardplace::PlannedMove> = Vec::new();
         {
             let placement = dist.placement.lock().unwrap();
-            let Some(entry) = placement.chunks.get(&mv.key) else {
-                return Ok(false);
-            };
-            if entry.hash != mv.hash
-                || !entry.nodes.iter().any(|n| n == &mv.from)
-                || entry.nodes.iter().any(|n| n == &mv.to)
-            {
-                eprintln!(
-                    "分散リバランス: 前提が変わったため移動を見送ります（{}: {}、{}→{}）",
-                    runtime.name, mv.key, mv.from, mv.to
-                );
-                return Ok(false);
-            }
-        }
-        // 1. 移動元の実体を取り、ハッシュを照合する。
-        let raw = if mv.from == dist.self_name {
-            shardstore::get_chunk_raw(&runtime.config, &runtime.name, mv.file_id, mv.index)
-                .ok()
-                .flatten()
-        } else {
-            let Some(source) = peer_of(&mv.from) else {
-                return Ok(false);
-            };
-            let path = format!("{base}/chunks/{}/{}", mv.file_id, mv.index);
-            match self.peer_get::<serde_json::Value>(source, &path).await {
-                Ok(value) => value
-                    .get("data_b64")
-                    .and_then(|v| v.as_str())
-                    .and_then(|text| shardstore::decode_b64(text).ok()),
-                Err(_) => None,
-            }
-        };
-        let Some(raw) = raw.filter(|bytes| shardstore::sha256_hex(bytes) == mv.hash) else {
-            eprintln!(
-                "分散リバランス: 移動元の実体が取れないか照合しません（{}: {}、{}）",
-                runtime.name, mv.key, mv.from
-            );
-            return Ok(false);
-        };
-        // 2. 移動先に実体を作る。
-        let delivered = if mv.to == dist.self_name {
-            shardstore::put_chunk_raw(&runtime.config, &runtime.name, mv.file_id, mv.index, &raw)
-                .is_ok()
-        } else {
-            let Some(peer) = peer_of(&mv.to) else {
-                return Ok(false);
-            };
-            let put = ShardChunkPut {
-                file_id: mv.file_id,
-                index: mv.index,
-                data_b64: shardstore::encode_b64(&raw),
-            };
-            self.peer_post(peer, &format!("{base}/chunks"), &put)
-                .await
-                .is_ok()
-        };
-        if !delivered {
-            eprintln!(
-                "分散リバランス: 移動先への配送に失敗（{}: {}、→{}）",
-                runtime.name, mv.key, mv.to
-            );
-            return Ok(false);
-        }
-        // 3. 移動先で読み戻して照合する。合わなければ、作った
-        // 実体をその場で消して見送る（配置記録はまだ移動元を
-        // 指しているため、データは無事）。
-        let verified = if mv.to == dist.self_name {
-            shardstore::get_chunk_raw(&runtime.config, &runtime.name, mv.file_id, mv.index)
-                .ok()
-                .flatten()
-                .map(|bytes| shardstore::sha256_hex(&bytes) == mv.hash)
-                .unwrap_or(false)
-        } else {
-            let Some(peer) = peer_of(&mv.to) else {
-                return Ok(false);
-            };
-            let path = format!("{base}/chunks/{}/{}", mv.file_id, mv.index);
-            match self.peer_get::<serde_json::Value>(peer, &path).await {
-                Ok(value) => value
-                    .get("data_b64")
-                    .and_then(|v| v.as_str())
-                    .and_then(|text| shardstore::decode_b64(text).ok())
-                    .map(|bytes| shardstore::sha256_hex(&bytes) == mv.hash)
-                    .unwrap_or(false),
-                Err(_) => false,
-            }
-        };
-        if !verified {
-            eprintln!(
-                "分散リバランス: 移動先の照合に失敗（{}: {}、→{}）。作った実体を消して見送ります",
-                runtime.name, mv.key, mv.to
-            );
-            let del = ShardChunkDelete {
-                file_id: mv.file_id,
-                index: Some(mv.index),
-            };
-            if mv.to == dist.self_name {
-                let _ = shardstore::delete_chunk_raw(&runtime.config, &runtime.name, &del);
-            } else if let Some(peer) = peer_of(&mv.to) {
-                let _ = self.peer_post(peer, &format!("{base}/delete"), &del).await;
-            }
-            return Ok(false);
-        }
-        // 4. 配置記録を切り替えて保存する（旧コピーを消す前に
-        // 記録を前進させる）。前提が変わっていたら記録は触ら
-        // ない（移動先のコピーは目標外として残骸掃除が扱う）。
-        {
-            let mut placement = dist.placement.lock().unwrap();
-            let Some(entry) = placement.chunks.get_mut(&mv.key) else {
-                return Ok(false);
-            };
-            if entry.hash != mv.hash
-                || !entry.nodes.iter().any(|n| n == &mv.from)
-                || entry.nodes.iter().any(|n| n == &mv.to)
-            {
-                eprintln!(
-                    "分散リバランス: 記録切替の前提が変わったため見送ります（{}: {}、{}→{}）",
-                    runtime.name, mv.key, mv.from, mv.to
-                );
-                return Ok(false);
-            }
-            for node in entry.nodes.iter_mut() {
-                if *node == mv.from {
-                    *node = mv.to.clone();
+            for mv in moves {
+                let ok = placement
+                    .chunks
+                    .get(&mv.key)
+                    .map(|entry| {
+                        entry.hash == mv.hash
+                            && entry.nodes.iter().any(|n| n == &mv.from)
+                            && !entry.nodes.iter().any(|n| n == &mv.to)
+                    })
+                    .unwrap_or(false);
+                if ok {
+                    candidates.push(mv.clone());
+                } else {
+                    eprintln!(
+                        "分散リバランス: 前提が変わったため移動を見送ります（{}: {}、{}→{}）",
+                        runtime.name, mv.key, mv.from, mv.to
+                    );
                 }
             }
         }
-        if let Err(e) = dist.persist() {
-            eprintln!(
-                "分散リバランス: 配置記録の保存に失敗（{}: {}）: {e:#}",
-                runtime.name, mv.key
-            );
+        // 1. 移動元の実体を、出所ごとにまとめて取り、ハッシュ
+        // を照合する（取れたものだけを材料にする）。
+        let mut raws: HashMap<(u64, u64), Vec<u8>> = HashMap::new();
+        {
+            let mut fetch_groups: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+            let mut fetch_hash: HashMap<(u64, u64), String> = HashMap::new();
+            for mv in &candidates {
+                let key = (mv.file_id, mv.index);
+                if mv.from == dist.self_name {
+                    if let Ok(Some(raw)) =
+                        shardstore::get_chunk_raw(&runtime.config, &runtime.name, key.0, key.1)
+                    {
+                        if shardstore::sha256_hex(&raw) == mv.hash {
+                            raws.insert(key, raw);
+                        }
+                    }
+                } else {
+                    fetch_groups
+                        .entry(mv.from.clone())
+                        .or_default()
+                        .push(key);
+                    fetch_hash.insert(key, mv.hash.clone());
+                }
+            }
+            for (source_name, keys) in &fetch_groups {
+                let Some(source) = peer_of(source_name) else {
+                    continue;
+                };
+                let fetched = self.peer_fetch_chunks(source, base, keys).await;
+                for (key, raw) in fetched {
+                    if fetch_hash
+                        .get(&key)
+                        .map(|hash| shardstore::sha256_hex(&raw) == *hash)
+                        .unwrap_or(false)
+                    {
+                        raws.insert(key, raw);
+                    }
+                }
+            }
         }
-        // 5. 旧コピーを消す。失敗しても、残った旧コピーは次の
-        // サイクルの残骸掃除が目標外の良いコピーとして消す
-        // （記録は照合済みの移動先を指しているため安全側）。
-        let del = ShardChunkDelete {
-            file_id: mv.file_id,
-            index: Some(mv.index),
-        };
-        if mv.from == dist.self_name {
-            if let Err(e) = shardstore::delete_chunk_raw(&runtime.config, &runtime.name, &del) {
+        let mut fetched_moves: Vec<crate::shardplace::PlannedMove> = Vec::new();
+        for mv in &candidates {
+            if raws.contains_key(&(mv.file_id, mv.index)) {
+                fetched_moves.push(mv.clone());
+            } else {
                 eprintln!(
-                    "分散リバランス: 旧コピーの削除に失敗（{}: {}、{}）: {e:#}",
+                    "分散リバランス: 移動元の実体が取れないか照合しません（{}: {}、{}）",
                     runtime.name, mv.key, mv.from
                 );
             }
-        } else if let Some(peer) = peer_of(&mv.from) {
-            if let Err(e) = self.peer_post(peer, &format!("{base}/delete"), &del).await {
-                eprintln!(
-                    "分散リバランス: 旧コピーの削除に失敗（{}: {}、{}）: {e:#}",
-                    runtime.name, mv.key, mv.from
-                );
+        }
+        // 2. 移動先に実体を、宛先ごとにまとめて作る。
+        let mut delivered_moves: Vec<crate::shardplace::PlannedMove> = Vec::new();
+        {
+            let mut put_groups: HashMap<String, Vec<ShardChunkPut>> = HashMap::new();
+            let mut put_moves: HashMap<String, Vec<crate::shardplace::PlannedMove>> =
+                HashMap::new();
+            for mv in &fetched_moves {
+                let raw = &raws[&(mv.file_id, mv.index)];
+                if mv.to == dist.self_name {
+                    if shardstore::put_chunk_raw(
+                        &runtime.config,
+                        &runtime.name,
+                        mv.file_id,
+                        mv.index,
+                        raw,
+                    )
+                    .is_ok()
+                    {
+                        delivered_moves.push(mv.clone());
+                    } else {
+                        eprintln!(
+                            "分散リバランス: 移動先への配送に失敗（{}: {}、→{}）",
+                            runtime.name, mv.key, mv.to
+                        );
+                    }
+                } else {
+                    put_groups
+                        .entry(mv.to.clone())
+                        .or_default()
+                        .push(ShardChunkPut {
+                            file_id: mv.file_id,
+                            index: mv.index,
+                            data_b64: shardstore::encode_b64(raw),
+                        });
+                    put_moves
+                        .entry(mv.to.clone())
+                        .or_default()
+                        .push(mv.clone());
+                }
+            }
+            for (target, puts) in &put_groups {
+                let Some(peer) = peer_of(target) else {
+                    continue;
+                };
+                let stored = self.peer_put_chunks(peer, base, puts).await;
+                for mv in &put_moves[target] {
+                    if stored.contains(&(mv.file_id, mv.index)) {
+                        delivered_moves.push(mv.clone());
+                    } else {
+                        eprintln!(
+                            "分散リバランス: 移動先への配送に失敗（{}: {}、→{}）",
+                            runtime.name, mv.key, mv.to
+                        );
+                    }
+                }
             }
         }
-        eprintln!(
-            "分散リバランス: 移動しました（{}: {}、{}→{}、{} バイト）",
-            runtime.name, mv.key, mv.from, mv.to, mv.size_bytes
-        );
-        Ok(true)
+        // 3. 移動先で読み戻して照合する（宛先ごとにまとめて）。
+        // 合わなければ、作った実体を消して見送る（配置記録は
+        // まだ移動元を指しているため、データは無事）。
+        let mut prepared: Vec<crate::shardplace::PlannedMove> = Vec::new();
+        {
+            let mut verify_groups: HashMap<String, Vec<crate::shardplace::PlannedMove>> =
+                HashMap::new();
+            for mv in &delivered_moves {
+                if mv.to == dist.self_name {
+                    let verified = shardstore::get_chunk_raw(
+                        &runtime.config,
+                        &runtime.name,
+                        mv.file_id,
+                        mv.index,
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|bytes| shardstore::sha256_hex(&bytes) == mv.hash)
+                    .unwrap_or(false);
+                    if verified {
+                        prepared.push(mv.clone());
+                    } else {
+                        eprintln!(
+                            "分散リバランス: 移動先の照合に失敗（{}: {}、→{}）。作った実体を消して見送ります",
+                            runtime.name, mv.key, mv.to
+                        );
+                        let _ = shardstore::delete_chunk_raw(
+                            &runtime.config,
+                            &runtime.name,
+                            &ShardChunkDelete {
+                                file_id: mv.file_id,
+                                index: Some(mv.index),
+                            },
+                        );
+                    }
+                } else {
+                    verify_groups
+                        .entry(mv.to.clone())
+                        .or_default()
+                        .push(mv.clone());
+                }
+            }
+            for (target, group) in &verify_groups {
+                let Some(peer) = peer_of(target) else {
+                    continue;
+                };
+                let keys: Vec<(u64, u64)> =
+                    group.iter().map(|mv| (mv.file_id, mv.index)).collect();
+                let fetched_back = self.peer_fetch_chunks(peer, base, &keys).await;
+                let mut failed: Vec<ShardChunkDelete> = Vec::new();
+                for mv in group {
+                    let verified = fetched_back
+                        .get(&(mv.file_id, mv.index))
+                        .map(|bytes| shardstore::sha256_hex(bytes) == mv.hash)
+                        .unwrap_or(false);
+                    if verified {
+                        prepared.push(mv.clone());
+                    } else {
+                        eprintln!(
+                            "分散リバランス: 移動先の照合に失敗（{}: {}、→{}）。作った実体を消して見送ります",
+                            runtime.name, mv.key, mv.to
+                        );
+                        failed.push(ShardChunkDelete {
+                            file_id: mv.file_id,
+                            index: Some(mv.index),
+                        });
+                    }
+                }
+                if !failed.is_empty() {
+                    let _ = self.peer_delete_chunks(peer, base, &failed).await;
+                }
+            }
+        }
+        prepared
     }
 
     /// 自分のチャンクが欠け・破損していたら、複製の生チャンクで埋め戻す。
+    ///
+    /// 欠けの収集は自ノードの実体確認（ハッシュ照合まで）が
+    /// 材料で、取得はまとめて行う（前提3）。受け取った実体は
+    /// 置く前に必ずハッシュを照合する（索引・相手の申告を
+    /// 信じない。従来どおり）。
     async fn restore_missing_local(
         &self,
         runtime: &Arc<ShardRuntime>,
@@ -4478,6 +4999,7 @@ impl ShardManager {
             let guard = runtime.manifest.lock().unwrap();
             guard.clone()
         };
+        let mut missing: Vec<(u64, u64, String)> = Vec::new();
         for file in manifest.entries.values() {
             for (index, meta) in &file.chunks {
                 let local_ok = match shardstore::get_chunk_raw(
@@ -4489,28 +5011,28 @@ impl ShardManager {
                     Ok(Some(raw)) => shardstore::sha256_hex(&raw) == meta.hash,
                     _ => false,
                 };
-                if local_ok {
-                    continue;
+                if !local_ok {
+                    missing.push((file.id, *index, meta.hash.clone()));
                 }
-                let path = format!("{base}/chunks/{}/{}", file.id, index);
-                let Ok(value) = self.peer_get::<serde_json::Value>(peer, &path).await else {
-                    continue;
-                };
-                let Some(data_b64) = value.get("data_b64").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Ok(raw) = shardstore::decode_b64(data_b64) else {
-                    continue;
-                };
-                if shardstore::sha256_hex(&raw) == meta.hash {
-                    let _ = shardstore::put_chunk_raw(
-                        &runtime.config,
-                        &runtime.name,
-                        file.id,
-                        *index,
-                        &raw,
-                    );
-                }
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let keys: Vec<(u64, u64)> = missing.iter().map(|(f, i, _)| (*f, *i)).collect();
+        let fetched = self.peer_fetch_chunks(peer, base, &keys).await;
+        for (file_id, index, hash) in &missing {
+            let Some(raw) = fetched.get(&(*file_id, *index)) else {
+                continue;
+            };
+            if shardstore::sha256_hex(raw) == *hash {
+                let _ = shardstore::put_chunk_raw(
+                    &runtime.config,
+                    &runtime.name,
+                    *file_id,
+                    *index,
+                    raw,
+                );
             }
         }
     }
@@ -4838,6 +5360,26 @@ mod tests {
         // 証明書なし：全拒否。
         assert!(!peer_request_allowed(&entry, None, "GET"));
         assert!(!peer_request_allowed(&entry, None, "POST"));
+    }
+
+    /// 一括転送の窓割り：件数上限・大きさ上限の両方を守り、
+    /// 上限超の 1 件は単独の窓になること。
+    #[test]
+    fn batch_windows_respect_count_and_bytes() {
+        // 空は空。
+        assert!(batch_windows(&[]).is_empty());
+        // 件数上限で切れる。
+        let sizes = vec![10usize; BATCH_MAX_ITEMS + 1];
+        assert_eq!(
+            batch_windows(&sizes),
+            vec![(0, BATCH_MAX_ITEMS), (BATCH_MAX_ITEMS, BATCH_MAX_ITEMS + 1)]
+        );
+        // 大きさ上限で切れる（16MiB×3 → 2件＋1件）。
+        let sizes = vec![16 * 1024 * 1024usize; 3];
+        assert_eq!(batch_windows(&sizes), vec![(0, 2), (2, 3)]);
+        // 上限超の 1 件は単独で送る（落とさない）。
+        let sizes = vec![BATCH_MAX_BYTES + 1, 10];
+        assert_eq!(batch_windows(&sizes), vec![(0, 1), (1, 2)]);
     }
 
     /// ゲートウェイの取得順：配置表の保持ノード群→正本の順で、
@@ -5274,6 +5816,125 @@ mod tests {
             ..op.clone()
         };
         assert!(manager.convert_distributed(&bad).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// テスト用の移動（配置記録の切替材料）。
+    fn test_move(file_id: u64, index: u64, from: &str, to: &str, hash: &str) -> crate::shardplace::PlannedMove {
+        crate::shardplace::PlannedMove {
+            key: crate::shardplace::chunk_key(file_id, index),
+            file_id,
+            index,
+            from: from.to_string(),
+            to: to.to_string(),
+            hash: hash.to_string(),
+            size_bytes: 100,
+        }
+    }
+
+    /// テスト用の配置エントリを仕込む。
+    fn seed_entry(dist: &DistributedState, file_id: u64, index: u64, nodes: &[&str], hash: &str) {
+        dist.placement.lock().unwrap().chunks.insert(
+            crate::shardplace::chunk_key(file_id, index),
+            crate::shardplace::PlacementEntry {
+                nodes: nodes.iter().map(|n| n.to_string()).collect(),
+                version: 1,
+                hash: hash.to_string(),
+                size_bytes: 100,
+            },
+        );
+    }
+
+    /// サイクル単位保存：複数移動の切替がまとめて適用され、
+    /// ディスクの配置記録にも一括で反映されること。
+    #[test]
+    fn rebalance_switches_apply_and_persist_together() {
+        let (dir, config) = temp_config();
+        let name = "vol-switch-a";
+        let dist = test_distributed(
+            &config,
+            name,
+            vec![test_peer("node-test"), test_peer("node-peer")],
+            vec![],
+            1,
+            true,
+            None,
+        );
+        seed_entry(&dist, 1, 0, &["node-test"], "h1");
+        seed_entry(&dist, 1, 1, &["node-test"], "h2");
+        let moves = vec![
+            test_move(1, 0, "node-test", "node-peer", "h1"),
+            test_move(1, 1, "node-test", "node-peer", "h2"),
+        ];
+        let applied = dist.apply_rebalance_switches(&moves).unwrap();
+        assert_eq!(applied.len(), 2);
+        // ディスクの記録も切り替わっている（＝保存まで済んだ）。
+        let on_disk = crate::shardplace::PlacementFile::load(&dist.placement_path)
+            .unwrap()
+            .expect("配置記録が保存されているはずです");
+        for key in ["1/0", "1/1"] {
+            assert_eq!(on_disk.chunks[key].nodes, vec!["node-peer".to_string()]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// サイクル単位保存：前提が変わっていた移動は見送り、
+    /// 適用できた分だけがディスクにも反映されること。
+    #[test]
+    fn rebalance_switches_skip_changed_preconditions() {
+        let (dir, config) = temp_config();
+        let name = "vol-switch-b";
+        let dist = test_distributed(
+            &config,
+            name,
+            vec![test_peer("node-test"), test_peer("node-peer")],
+            vec![],
+            1,
+            true,
+            None,
+        );
+        seed_entry(&dist, 1, 0, &["node-test"], "h1");
+        seed_entry(&dist, 1, 1, &["node-test"], "h2");
+        let moves = vec![
+            test_move(1, 0, "node-test", "node-peer", "h1"),
+            // ハッシュが記録と違う＝前提が変わっている。
+            test_move(1, 1, "node-test", "node-peer", "stale"),
+        ];
+        let applied = dist.apply_rebalance_switches(&moves).unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].key, "1/0");
+        let on_disk = crate::shardplace::PlacementFile::load(&dist.placement_path)
+            .unwrap()
+            .expect("配置記録が保存されているはずです");
+        assert_eq!(on_disk.chunks["1/0"].nodes, vec!["node-peer".to_string()]);
+        assert_eq!(on_disk.chunks["1/1"].nodes, vec!["node-test".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// サイクル単位保存：保存に失敗したら Err を返し、呼び出し
+    /// 側が旧コピー削除へ進まない形になること（ディスクの記録
+    /// は切り替わっていない）。
+    #[test]
+    fn rebalance_switches_persist_failure_is_an_error() {
+        let (dir, config) = temp_config();
+        let name = "vol-switch-c";
+        // 保存先の親をファイルで塞ぎ、保存が必ず失敗する形にする。
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel::<BridgeRequest>();
+        let dist = DistributedState {
+            self_name: "node-test".to_string(),
+            placement: Mutex::new(crate::shardplace::PlacementFile::new(
+                vec![test_peer("node-test"), test_peer("node-peer")],
+                1,
+                vec![],
+            )),
+            placement_path: blocker.join("placement.json"),
+            bridge: Mutex::new(tx),
+        };
+        seed_entry(&dist, 1, 0, &["node-test"], "h1");
+        let moves = vec![test_move(1, 0, "node-test", "node-peer", "h1")];
+        assert!(dist.apply_rebalance_switches(&moves).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

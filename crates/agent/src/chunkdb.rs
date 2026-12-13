@@ -91,6 +91,13 @@ impl ChunkDb {
     /// meta の値を読む。
     fn meta_get(&self, key: &str) -> Option<String> {
         let conn = self.conn.lock().unwrap();
+        Self::meta_get_conn(&conn, key)
+    }
+
+    /// meta の値を読む（接続を既に持っている呼び出し側用。
+    /// `meta_get` は接続ロックを取り直すため、ロック保持中に
+    /// 呼ぶと自己デッドロックになる。保持中は必ずこちらを使う）。
+    fn meta_get_conn(conn: &Connection, key: &str) -> Option<String> {
         conn.query_row(
             "SELECT value FROM meta WHERE key = ?1",
             params![key],
@@ -349,11 +356,91 @@ impl ChunkDb {
         Ok((count, total))
     }
 
-    /// 軽い整合確認（プロセス中に1回だけ呼ばれる想定）。
+    /// 簡易確認（開く経路用）。実体には一切触らず、DB 内部
+    /// だけで健全性を見る：SQLite の quick_check と、meta の
+    /// 追跡値（件数・合計）と実行数の突き合わせ（ずれは実数に
+    /// 合わせて直す）。
     ///
-    /// 実体の中身は読まず、置き場のメタデータ（名前と大きさ）と
-    /// DB を突き合わせる。結果はログへ出し、戻り値は
-    /// （整合が取れているか, 差分の件数）。
+    /// 索引と実体の乖離（範囲外で実体が消えた等）はここでは
+    /// 直さない。正しさは読み取り・修復の側で担保する：実体を
+    /// 使う段では必ずマニフェストのハッシュと照合し、索引に
+    /// あって実体が無いチャンクは「持っていない」として
+    /// 送り直しの対象になる（DISTRIBUTED-SHARD-ROLLOUT.md
+    /// 第13節の前提2。実体の全走査は初回構築と明示的な修復
+    /// 操作だけに残す）。
+    ///
+    /// 戻り値：DB が使える状態なら `true`。
+    pub fn quick_check(&self) -> bool {
+        let started = Instant::now();
+        {
+            let conn = self.conn.lock().unwrap();
+            let integrity: String = conn
+                .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+                .unwrap_or_else(|_| "error".to_string());
+            if integrity != "ok" {
+                eprintln!(
+                    "チャンク索引 DB（{}）の簡易確認: SQLite の整合確認が異常です（{}）",
+                    self.volume, integrity
+                );
+                return false;
+            }
+            let (count, total): (i64, i64) = match conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM chunks",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!(
+                        "チャンク索引 DB（{}）の簡易確認: 集計に失敗しました: {err}",
+                        self.volume
+                    );
+                    return false;
+                }
+            };
+            // 接続ロック保持中なので、ロックを取り直す
+            // meta_get は使わず、接続渡しの版で読む。
+            let meta_count = Self::meta_get_conn(&conn, "chunk_count")
+                .and_then(|v| v.parse::<i64>().ok());
+            let meta_total = Self::meta_get_conn(&conn, "total_bytes")
+                .and_then(|v| v.parse::<i64>().ok());
+            if meta_count == Some(count) && meta_total == Some(total) {
+                eprintln!(
+                    "チャンク索引 DB（{}）の簡易確認: 正常（{} 件、{:.2} 秒）",
+                    self.volume,
+                    count,
+                    started.elapsed().as_secs_f64()
+                );
+                return true;
+            }
+            eprintln!(
+                "チャンク索引 DB（{}）の簡易確認: 追跡値が実数とずれています（件数 {:?}→{}、合計 {:?}→{}）。実数に合わせて直します",
+                self.volume, meta_count, count, meta_total, total
+            );
+        }
+        // 追跡値を実数へ合わせ直す（refresh_totals は接続を
+        // 取り直すため、ロックを外してから呼ぶ）。
+        match self.refresh_totals() {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!(
+                    "チャンク索引 DB（{}）の簡易確認: 追跡値の修正に失敗しました: {err:#}",
+                    self.volume
+                );
+                false
+            }
+        }
+    }
+
+    /// 軽い整合確認（実体メタデータとの突き合わせ）。
+    ///
+    /// 置き場のメタデータ（名前と大きさ）と DB を突き合わせる。
+    /// 件数が多いボリューム（emdash-host-archive の31万件）では
+    /// 置き場の走査そのものが数十分かかるため、開く経路からは
+    /// 呼ばない（第13節の前提2）。実体との突き合わせが必要な
+    /// 場合は、明示的な修復操作（完全走査の作り直し）を使う。
+    /// 結果はログへ出し、戻り値は（整合が取れているか,
+    /// 差分の件数）。
     pub fn light_check(&self, config: &AgentConfig) -> (bool, u64) {
         let started = Instant::now();
         let disk = scan_store_metadata(config, &self.volume);
@@ -579,10 +666,11 @@ fn index_slot(config: &AgentConfig, volume: &str) -> Arc<IndexSlot> {
 
 /// ボリュームの索引 DB を得る（必要なら開く／構築する）。
 ///
-/// プロセス中に1回だけ、開く処理（既存 DB の読み込み＋軽い整合確認、
-/// または初回構築の全走査）を行う。他の呼び出しが開く処理の最中に
-/// 来た場合は、終わるまで待つ。開けなかった場合は `None` を返し、
-/// 呼び出し側は索引なしの経路（使用量の stat 合計・空の一覧）へ倒す。
+/// プロセス中に1回だけ、開く処理（既存 DB の読み込み＋ DB
+/// 内部だけの簡易確認、または初回構築の全走査）を行う。他の
+/// 呼び出しが開く処理の最中に来た場合は、終わるまで待つ。
+/// 開けなかった場合は `None` を返し、呼び出し側は索引なしの
+/// 経路（使用量の stat 合計・空の一覧）へ倒す。
 pub fn index_for(config: &AgentConfig, volume: &str) -> Option<Arc<ChunkDb>> {
     let slot = index_slot(config, volume);
     {
@@ -672,8 +760,16 @@ fn open_or_build(config: &AgentConfig, volume: &str) -> Option<Arc<ChunkDb>> {
             return None;
         }
     } else {
-        // 既存の索引は、軽い整合確認をしてから使う。
-        db.light_check(config);
+        // 既存の索引は、実体を走査せずにそのまま使う（前提2）。
+        // 開く経路の確認は DB 内部だけの簡易確認に限る。実体
+        // との乖離は、読み取り・修復が実物のハッシュ照合で
+        // 担保する（quick_check の説明を参照）。
+        if !db.quick_check() {
+            db.set_state("needs_repair");
+            eprintln!(
+                "チャンク索引 DB（{volume}）を要修復にしました（簡易確認が異常です）。修復操作で再構築してください"
+            );
+        }
     }
     Some(db)
 }
@@ -832,6 +928,64 @@ mod tests {
         assert_eq!(count, 5);
         assert_eq!(total, 50);
         assert_eq!(db.state(), "ready");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// 索引スロットを「未開」に戻す（テスト用：プロセス再起動
+    /// ＝索引の開き直しを模す。DB ファイルには触らない）。
+    fn reset_slot(config: &AgentConfig, volume: &str) {
+        let slot = index_slot(config, volume);
+        let mut state = slot.state.lock().unwrap();
+        *state = SlotState::Empty;
+        slot.changed.notify_all();
+    }
+
+    /// 開き直しでは実体を走査しないこと（前提2、
+    /// DISTRIBUTED-SHARD-ROLLOUT.md 第13節）：索引 DB が
+    /// 既にある場合は、実体側の変化（範囲外での削除）を
+    /// その場で直したりせず、DB の中身をそのまま返す。
+    /// 旧来の light_check を開く経路で呼ぶと、消えた実体の
+    /// 行が一覧から落ちて、このテストは失敗する。
+    #[test]
+    fn reopen_uses_index_without_scanning_store() -> Result<()> {
+        let (dir, config) = temp_config();
+        let vol = "vol-db-e";
+        for i in 0..10u64 {
+            place_chunk(&config, vol, 1, i, b"0123456789");
+        }
+        let db = index_for(&config, vol).expect("索引が開けるはずです");
+        assert_eq!(db.chunk_count(), 10);
+        drop(db);
+        // 範囲外で実体を 1 件消し、索引を開き直す。
+        std::fs::remove_file(config.shard_chunk_path(vol, 1, 0))?;
+        reset_slot(&config, vol);
+        let db = index_for(&config, vol).expect("索引が開けるはずです");
+        // 走査していれば行が落ちるはずが、DB の一覧は不変。
+        assert_eq!(db.chunk_count(), 10);
+        assert_eq!(db.list().len(), 10);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// 簡易確認が、meta の追跡値（件数・合計）のずれを DB の
+    /// 実数に合わせて直すこと（実体には触らない）。
+    #[test]
+    fn quick_check_reconciles_meta_totals() -> Result<()> {
+        let (dir, config) = temp_config();
+        let vol = "vol-db-f";
+        place_chunk(&config, vol, 1, 0, b"aaaa");
+        place_chunk(&config, vol, 1, 1, b"bb");
+        let db = index_for(&config, vol).expect("索引が開けるはずです");
+        // meta の追跡値だけを壊す。
+        {
+            let conn = db.conn.lock().unwrap();
+            ChunkDb::meta_set(&conn, "total_bytes", "999")?;
+            ChunkDb::meta_set(&conn, "chunk_count", "42")?;
+        }
+        assert!(db.quick_check());
+        assert_eq!(db.chunk_count(), 2);
+        assert_eq!(db.total_bytes(), 6);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

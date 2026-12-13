@@ -1046,6 +1046,62 @@ mod tests {
         assert!(deleted_nodes.contains(&"c"));
     }
 
+    /// 配置記録がコピー数 1 で 1 エントリだけを持つ配置記録を
+    /// 作る（サイクル単位保存のクラッシュ窓テスト用）。
+    fn placement_copy1(nodes: Vec<&str>) -> PlacementFile {
+        let mut file = PlacementFile::new(vec![peer3("a"), peer3("b"), peer3("c")], 1, vec![]);
+        file.chunks.insert(
+            chunk_key(1, 0),
+            PlacementEntry {
+                nodes: nodes.iter().map(|n| n.to_string()).collect(),
+                version: 1,
+                hash: "h1".to_string(),
+                size_bytes: 100,
+            },
+        );
+        file
+    }
+
+    /// サイクル単位保存のクラッシュ窓（保存前）：リバランスの
+    /// 移動先には照合済みコピーが既に届いているが、配置記録の
+    /// 一括保存の前に落ちた形。再開後の修復計画は、記録が指す
+    /// 移動元のコピーを決して消さず、良いコピーが最低 1 つ
+    /// 残る形に収束すること（移動先の余分なコピーを消すのは
+    /// 許容する）。
+    #[test]
+    fn deferred_save_crash_before_persist_keeps_recorded_copy() {
+        // 記録はまだ移動元 a を指す。実体は a と b の両方にある。
+        let placement = placement_copy1(vec!["a"]);
+        let held = held_with(vec![("a", 1, 0, "h1"), ("b", 1, 0, "h1")]);
+        let plan = plan_alignment_and_cleanup(&one_chunk(), &live_files(), &placement, &held);
+        assert!(
+            plan.deletes.iter().all(|d| d.node != "a"),
+            "記録が指すコピーを消してはいけない: {:?}",
+            plan.deletes
+        );
+        // 削除を適用しても、良いコピーが最低 1 つ残る。
+        let mut remaining: Vec<&str> = vec!["a", "b"];
+        for del in &plan.deletes {
+            remaining.retain(|n| *n != del.node);
+        }
+        assert!(!remaining.is_empty(), "良いコピーが全て消える計画です");
+    }
+
+    /// サイクル単位保存のクラッシュ窓（保存後・旧コピー削除前）：
+    /// 配置記録は移動先を指すよう保存済みだが、移動元の旧
+    /// コピーがまだ残っている形。再開後の修復計画は、記録が
+    /// 指す移動先のコピーを残し、旧コピーだけを消すこと。
+    #[test]
+    fn deferred_save_crash_after_persist_deletes_only_old_copy() {
+        // 記録は移動先 b を指す。実体は a と b の両方にある。
+        let placement = placement_copy1(vec!["b"]);
+        let held = held_with(vec![("a", 1, 0, "h1"), ("b", 1, 0, "h1")]);
+        let plan = plan_alignment_and_cleanup(&one_chunk(), &live_files(), &placement, &held);
+        assert_eq!(plan.deletes.len(), 1);
+        assert_eq!(plan.deletes[0].node, "a");
+        assert_eq!(plan.deletes[0].reason, CleanupReason::ExtraGoodCopy);
+    }
+
     /// リバランスの材料を組む：ノード状態（プール保持付き）と、
     /// チャンク仕様（ファイル ID・番号・大きさ・目標集合）から
     /// 配置記録・マニフェストのチャンク一覧・保持一覧を作る。
